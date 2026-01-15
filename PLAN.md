@@ -730,3 +730,216 @@ Claude executes the script directly - no daemon, no separate process to manage.
 5. **All memories are project-scoped**: No global memories. Each project maintains its own knowledge base.
 
 6. **File references with reasons**: Each memory includes referenced files with explanations, enabling staleness detection and verification.
+
+---
+
+## Revision: Reliable Session Management (Jan 2026)
+
+### Problem: SessionEnd is Unreliable
+
+SessionEnd hook is flaky/missing in Claude Code:
+- May not fire on crash, kill, timeout, or terminal disconnect
+- VSCode extension has reported premature firing issues
+- Feature requests still open (GitHub issues #4318, #4366, #5371)
+
+**Solution**: Don't rely on SessionEnd. Use timeout-based orphan detection triggered on SessionStart.
+
+### Revised Architecture
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                      SESSION START                            │
+├──────────────────────────────────────────────────────────────┤
+│ 1. Register this session as status='active' in DB            │
+│ 2. Spawn background cleanup process (with PID-based mutex):  │
+│    - Find sessions: status='active' AND last_activity < 30m  │
+│    - Mark them status='orphaned'                             │
+│    - Run Haiku analysis on orphaned sessions (if enabled)    │
+│    - Detect git branch merges, consolidate memories          │
+│ 3. Inject context from memories                              │
+└──────────────────────────────────────────────────────────────┘
+                              │
+                              ▼
+┌──────────────────────────────────────────────────────────────┐
+│                    DURING SESSION                             │
+├──────────────────────────────────────────────────────────────┤
+│ PreToolUse:                                                  │
+│   - Append tool call to session log (JSONL, timestamped)     │
+│   - UPDATE session_logs SET last_activity = NOW()            │
+│   - Churn detection (existing logic)                         │
+│                                                              │
+│ PostToolUse:                                                 │
+│   - Append tool result to session log                        │
+│   - UPDATE last_activity                                     │
+│                                                              │
+│ Stop (new):                                                  │
+│   - Mark session status='idle' (NOT 'ended')                 │
+│   - Session may resume, so don't finalize                    │
+└──────────────────────────────────────────────────────────────┘
+                              │
+                              ▼
+┌──────────────────────────────────────────────────────────────┐
+│              CLEANUP (runs on NEXT session start)             │
+├──────────────────────────────────────────────────────────────┤
+│ Background process with PID-based mutex:                     │
+│                                                              │
+│ Lock acquisition:                                            │
+│   1. Check ~/.claude-memory/.cleanup.lock                    │
+│   2. If exists, read PID and check if process alive          │
+│   3. If dead (stale lock), steal lock                        │
+│   4. If alive, skip cleanup (another process handling it)    │
+│                                                              │
+│ Cleanup tasks:                                               │
+│   1. SELECT sessions WHERE status='active'                   │
+│      AND last_activity < NOW() - 30 minutes                  │
+│   2. For each orphaned session:                              │
+│      - UPDATE status = 'orphaned'                            │
+│      - Queue for Haiku analysis (if config enabled)          │
+│   3. Check git for merged branches:                          │
+│      - git branch --merged <main-branch>                     │
+│      - Consolidate memories from merged → target             │
+│      - Mark branches.is_merged = TRUE                        │
+│   4. Release lock                                            │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### Database Schema Updates
+
+```sql
+-- Add to session_logs table
+ALTER TABLE session_logs ADD COLUMN status TEXT DEFAULT 'active';
+-- Values: 'active', 'idle', 'orphaned', 'analyzed'
+
+ALTER TABLE session_logs ADD COLUMN last_activity TIMESTAMP;
+
+-- Add to branches table (already exists but document usage)
+-- is_merged BOOLEAN DEFAULT FALSE
+-- merged_into_branch_id INTEGER REFERENCES branches(id)
+-- merged_at TIMESTAMP
+```
+
+### Session Status State Machine
+
+```
+                    ┌─────────┐
+     SessionStart   │         │
+    ─────────────►  │ active  │
+                    │         │
+                    └────┬────┘
+                         │
+            ┌────────────┼────────────┐
+            │            │            │
+            ▼            ▼            ▼
+       Stop hook    30min timeout   Crash/Kill
+            │            │            │
+            ▼            │            │
+       ┌────────┐        │            │
+       │  idle  │────────┴────────────┘
+       └────────┘                │
+            │                    │
+            │     Cleanup detects no activity
+            │                    │
+            ▼                    ▼
+       ┌──────────┐        ┌──────────┐
+       │ orphaned │◄───────│ orphaned │
+       └────┬─────┘        └──────────┘
+            │
+            │  Haiku analysis (if enabled)
+            ▼
+       ┌──────────┐
+       │ analyzed │
+       └──────────┘
+```
+
+### Config Additions
+
+```json
+{
+  "orphan_timeout_minutes": 30,
+  "auto_analyze_orphaned": false,
+  "cleanup_on_session_start": true
+}
+```
+
+### Lock File Format
+
+```
+~/.claude-memory/.cleanup.lock
+Contents: {"pid": 12345, "started": "2026-01-15T10:30:00Z"}
+```
+
+**Deadlock detection**: If lock file exists but PID is not running, the lock is stale and can be stolen.
+
+### Linear Session Logging Format
+
+Session logs stored as JSONL in `sessions/{session_id}.jsonl`:
+
+```jsonl
+{"ts": "2026-01-15T10:30:00Z", "type": "session_start", "cwd": "/path/to/project", "branch": "main"}
+{"ts": "2026-01-15T10:30:05Z", "type": "tool_call", "tool": "Grep", "input": {"pattern": "auth"}}
+{"ts": "2026-01-15T10:30:06Z", "type": "tool_result", "tool": "Grep", "output_size": 1234, "success": true}
+{"ts": "2026-01-15T10:30:10Z", "type": "tool_call", "tool": "Read", "input": {"file_path": "/path/to/auth.ts"}}
+{"ts": "2026-01-15T10:30:11Z", "type": "tool_result", "tool": "Read", "output_size": 5678, "success": true}
+{"ts": "2026-01-15T10:35:00Z", "type": "stop", "reason": "idle"}
+```
+
+### Branch Merge Detection
+
+On cleanup, detect merged branches:
+
+```python
+def detect_merged_branches(project_path: str, project_id: int):
+    # Get main branch name
+    main_branch = get_main_branch(project_path)  # 'main' or 'master'
+
+    # Get merged branches
+    result = subprocess.run(
+        ["git", "branch", "--merged", main_branch],
+        capture_output=True, text=True, cwd=project_path
+    )
+
+    merged = [b.strip().lstrip('* ') for b in result.stdout.splitlines()]
+    merged = [b for b in merged if b and b != main_branch]
+
+    for branch_name in merged:
+        branch = db.get_branch(project_id, branch_name)
+        if branch and not branch['is_merged']:
+            # Consolidate memories
+            consolidate_branch_memories(branch['id'], main_branch_id)
+            # Mark as merged
+            db.mark_branch_merged(branch['id'], main_branch_id)
+```
+
+### Memory Consolidation Strategy
+
+When branch A merges into branch B:
+1. Copy all memories from A to B (with branch_id = B)
+2. Deduplicate by question similarity (>0.9 semantic match)
+3. Keep higher-reliability source on conflict
+4. Mark A as merged, preserve original memories (for history)
+
+### Files to Modify
+
+| File | Changes |
+|------|---------|
+| `lib/db.py` | Add status/last_activity columns, session state methods, branch merge methods |
+| `bin/claude-memory` | Rewrite hooks for linear logging, add Stop hook, add cleanup spawn |
+| `install.sh` | Register Stop hook |
+| `README.md` | Document new behavior |
+
+### Files to Create
+
+| File | Purpose |
+|------|---------|
+| `lib/cleanup.py` | Background cleanup: mutex, orphan detection, branch merge, Haiku analysis |
+
+### Implementation Order
+
+1. **Schema migration** - Add columns to session_logs
+2. **Linear logging** - Rewrite PreToolUse/PostToolUse to append JSONL
+3. **Session registration** - SessionStart creates DB entry with status='active'
+4. **Stop hook** - Mark session as 'idle'
+5. **Cleanup module** - PID-based mutex, orphan detection
+6. **Branch merge** - Git detection + memory consolidation
+7. **Haiku analysis** - Optional analysis of orphaned sessions
+8. **Update install.sh** - Register Stop hook

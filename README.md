@@ -90,10 +90,14 @@ The system includes Claude Code hooks for background functionality:
 
 | Hook | Purpose |
 |------|---------|
-| `hook session-start` | Detect project, inject prior knowledge |
-| `hook session-end` | Save transcript, optional analysis |
-| `hook pre-tool` | Churn detection, memory hints |
-| `hook post-tool` | Research capture (if enabled) |
+| `hook session-start` | Register session, spawn cleanup, inject prior knowledge |
+| `hook pre-tool` | Linear logging, churn detection, memory hints |
+| `hook post-tool` | Linear logging, optional research capture |
+| `hook stop` | Mark session as idle (may resume) |
+| `hook session-end` | Mark session as ended (unreliable, backup only) |
+
+**Note:** SessionEnd is unreliable in Claude Code. The system uses timeout-based orphan detection
+triggered on the next SessionStart to handle crashed/killed sessions.
 
 To enable hooks, add to `~/.claude/settings.json`:
 
@@ -108,7 +112,7 @@ To enable hooks, add to `~/.claude/settings.json`:
       }]
     }],
     "PreToolUse": [{
-      "matcher": "Grep|Read|WebSearch|WebFetch|Glob",
+      "matcher": "*",
       "hooks": [{
         "type": "command",
         "command": "~/.claude-memory/venv/bin/python3 ~/.claude-memory/bin/claude-memory hook pre-tool",
@@ -116,10 +120,17 @@ To enable hooks, add to `~/.claude/settings.json`:
       }]
     }],
     "PostToolUse": [{
-      "matcher": "Grep|Read|WebSearch|WebFetch",
+      "matcher": "*",
       "hooks": [{
         "type": "command",
         "command": "~/.claude-memory/venv/bin/python3 ~/.claude-memory/bin/claude-memory hook post-tool",
+        "timeout": 5000
+      }]
+    }],
+    "Stop": [{
+      "hooks": [{
+        "type": "command",
+        "command": "~/.claude-memory/venv/bin/python3 ~/.claude-memory/bin/claude-memory hook stop",
         "timeout": 5000
       }]
     }],
@@ -133,6 +144,26 @@ To enable hooks, add to `~/.claude/settings.json`:
   }
 }
 ```
+
+## Configuration
+
+Create `~/.claude-memory/config.json` to customize behavior:
+
+```json
+{
+  "orphan_timeout_minutes": 30,
+  "auto_analyze_orphaned": false,
+  "cleanup_on_session_start": true,
+  "auto_capture_research": false
+}
+```
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `orphan_timeout_minutes` | 30 | Minutes of inactivity before session is considered orphaned |
+| `auto_analyze_orphaned` | false | Run Haiku analysis on orphaned sessions (costs money) |
+| `cleanup_on_session_start` | true | Spawn background cleanup on each session start |
+| `auto_capture_research` | false | Auto-capture research from tool results (experimental) |
 
 ## File Structure
 

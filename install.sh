@@ -218,7 +218,7 @@ if [ "$HAS_JQ" = true ]; then
       }]
     }],
     "PreToolUse": [{
-      "matcher": "Grep|Read|WebSearch|WebFetch|Glob",
+      "matcher": "*",
       "hooks": [{
         "type": "command",
         "command": "$PYTHON_PATH $INSTALL_DIR/bin/claude-memory hook pre-tool",
@@ -226,10 +226,17 @@ if [ "$HAS_JQ" = true ]; then
       }]
     }],
     "PostToolUse": [{
-      "matcher": "Grep|Read|WebSearch|WebFetch",
+      "matcher": "*",
       "hooks": [{
         "type": "command",
         "command": "$PYTHON_PATH $INSTALL_DIR/bin/claude-memory hook post-tool",
+        "timeout": 5000
+      }]
+    }],
+    "Stop": [{
+      "hooks": [{
+        "type": "command",
+        "command": "$PYTHON_PATH $INSTALL_DIR/bin/claude-memory hook stop",
         "timeout": 5000
       }]
     }],

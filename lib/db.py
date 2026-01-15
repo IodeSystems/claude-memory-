@@ -117,10 +117,23 @@ class MemoryDB:
                 transcript TEXT,
                 tool_calls TEXT,
                 churn_detected BOOLEAN DEFAULT FALSE,
+                status TEXT DEFAULT 'active',
+                last_activity TIMESTAMP,
+                log_file TEXT,
                 started_at TIMESTAMP,
                 ended_at TIMESTAMP
             )
         """)
+
+        # Migration: add status and last_activity columns if missing
+        cursor.execute("PRAGMA table_info(session_logs)")
+        columns = {row[1] for row in cursor.fetchall()}
+        if 'status' not in columns:
+            cursor.execute("ALTER TABLE session_logs ADD COLUMN status TEXT DEFAULT 'active'")
+        if 'last_activity' not in columns:
+            cursor.execute("ALTER TABLE session_logs ADD COLUMN last_activity TIMESTAMP")
+        if 'log_file' not in columns:
+            cursor.execute("ALTER TABLE session_logs ADD COLUMN log_file TEXT")
 
         # Churn patterns table
         cursor.execute("""
@@ -137,6 +150,8 @@ class MemoryDB:
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_memories_project ON memories(project_id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_memories_branch ON memories(branch_id)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_branches_project ON branches(project_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_session_status ON session_logs(status)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_session_activity ON session_logs(last_activity)")
 
         conn.commit()
         conn.close()
@@ -342,5 +357,277 @@ class MemoryDB:
                 "source": row["source"],
                 "file_refs": row["file_refs"],
                 "created_at": row["created_at"]
+            }
+        return None
+
+    # =========================================================================
+    # Session Management
+    # =========================================================================
+
+    def create_session(
+        self,
+        session_id: str,
+        project_id: int,
+        branch_id: Optional[int] = None,
+        log_file: Optional[str] = None
+    ) -> int:
+        """Create a new session entry with status='active'."""
+        conn = self._connect()
+        cursor = conn.cursor()
+        now = datetime.now().isoformat()
+
+        cursor.execute("""
+            INSERT OR REPLACE INTO session_logs
+            (session_id, project_id, branch_id, status, last_activity, log_file, started_at)
+            VALUES (?, ?, ?, 'active', ?, ?, ?)
+        """, (session_id, project_id, branch_id, now, log_file, now))
+
+        session_db_id = cursor.lastrowid
+        conn.commit()
+        conn.close()
+        return session_db_id
+
+    def update_session_activity(self, session_id: str):
+        """Update last_activity timestamp for a session."""
+        conn = self._connect()
+        cursor = conn.cursor()
+        now = datetime.now().isoformat()
+
+        cursor.execute(
+            "UPDATE session_logs SET last_activity = ? WHERE session_id = ?",
+            (now, session_id)
+        )
+        conn.commit()
+        conn.close()
+
+    def update_session_status(self, session_id: str, status: str):
+        """Update session status (active, idle, orphaned, analyzed)."""
+        conn = self._connect()
+        cursor = conn.cursor()
+        now = datetime.now().isoformat()
+
+        updates = {"status": status, "last_activity": now}
+        if status in ('orphaned', 'analyzed'):
+            cursor.execute(
+                "UPDATE session_logs SET status = ?, ended_at = ? WHERE session_id = ?",
+                (status, now, session_id)
+            )
+        else:
+            cursor.execute(
+                "UPDATE session_logs SET status = ?, last_activity = ? WHERE session_id = ?",
+                (status, now, session_id)
+            )
+        conn.commit()
+        conn.close()
+
+    def get_session(self, session_id: str) -> Optional[dict]:
+        """Get session by ID."""
+        conn = self._connect()
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            SELECT id, session_id, project_id, branch_id, status, last_activity,
+                   log_file, started_at, ended_at
+            FROM session_logs WHERE session_id = ?
+        """, (session_id,))
+
+        row = cursor.fetchone()
+        conn.close()
+
+        if row:
+            return {
+                "id": row["id"],
+                "session_id": row["session_id"],
+                "project_id": row["project_id"],
+                "branch_id": row["branch_id"],
+                "status": row["status"],
+                "last_activity": row["last_activity"],
+                "log_file": row["log_file"],
+                "started_at": row["started_at"],
+                "ended_at": row["ended_at"]
+            }
+        return None
+
+    def get_orphaned_sessions(self, timeout_minutes: int = 30) -> list[dict]:
+        """Get sessions that are active but have no recent activity."""
+        conn = self._connect()
+        cursor = conn.cursor()
+
+        # Calculate cutoff time
+        from datetime import timedelta
+        cutoff = (datetime.now() - timedelta(minutes=timeout_minutes)).isoformat()
+
+        cursor.execute("""
+            SELECT id, session_id, project_id, branch_id, status, last_activity,
+                   log_file, started_at
+            FROM session_logs
+            WHERE status IN ('active', 'idle')
+              AND last_activity < ?
+        """, (cutoff,))
+
+        results = []
+        for row in cursor.fetchall():
+            results.append({
+                "id": row["id"],
+                "session_id": row["session_id"],
+                "project_id": row["project_id"],
+                "branch_id": row["branch_id"],
+                "status": row["status"],
+                "last_activity": row["last_activity"],
+                "log_file": row["log_file"],
+                "started_at": row["started_at"]
+            })
+
+        conn.close()
+        return results
+
+    # =========================================================================
+    # Branch Merge Management
+    # =========================================================================
+
+    def get_branch(self, project_id: int, branch_name: str) -> Optional[dict]:
+        """Get branch by project and name."""
+        conn = self._connect()
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            SELECT id, project_id, name, parent_branch_id, is_merged,
+                   merged_into_branch_id, merged_at, created_at
+            FROM branches
+            WHERE project_id = ? AND name = ?
+        """, (project_id, branch_name))
+
+        row = cursor.fetchone()
+        conn.close()
+
+        if row:
+            return {
+                "id": row["id"],
+                "project_id": row["project_id"],
+                "name": row["name"],
+                "parent_branch_id": row["parent_branch_id"],
+                "is_merged": bool(row["is_merged"]),
+                "merged_into_branch_id": row["merged_into_branch_id"],
+                "merged_at": row["merged_at"],
+                "created_at": row["created_at"]
+            }
+        return None
+
+    def get_unmerged_branches(self, project_id: int) -> list[dict]:
+        """Get all branches for a project that haven't been marked as merged."""
+        conn = self._connect()
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            SELECT id, project_id, name, parent_branch_id, is_merged, created_at
+            FROM branches
+            WHERE project_id = ? AND (is_merged = FALSE OR is_merged IS NULL)
+        """, (project_id,))
+
+        results = []
+        for row in cursor.fetchall():
+            results.append({
+                "id": row["id"],
+                "project_id": row["project_id"],
+                "name": row["name"],
+                "parent_branch_id": row["parent_branch_id"],
+                "is_merged": bool(row["is_merged"]) if row["is_merged"] is not None else False,
+                "created_at": row["created_at"]
+            })
+
+        conn.close()
+        return results
+
+    def mark_branch_merged(self, branch_id: int, merged_into_branch_id: int):
+        """Mark a branch as merged into another branch."""
+        conn = self._connect()
+        cursor = conn.cursor()
+        now = datetime.now().isoformat()
+
+        cursor.execute("""
+            UPDATE branches
+            SET is_merged = TRUE, merged_into_branch_id = ?, merged_at = ?
+            WHERE id = ?
+        """, (merged_into_branch_id, now, branch_id))
+
+        conn.commit()
+        conn.close()
+
+    def get_branch_memories(self, branch_id: int) -> list[dict]:
+        """Get all memories for a specific branch."""
+        conn = self._connect()
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            SELECT id, project_id, branch_id, question, answer, type, source,
+                   file_refs, times_accessed, created_at
+            FROM memories
+            WHERE branch_id = ?
+        """, (branch_id,))
+
+        results = []
+        for row in cursor.fetchall():
+            results.append({
+                "id": row["id"],
+                "project_id": row["project_id"],
+                "branch_id": row["branch_id"],
+                "question": row["question"],
+                "answer": row["answer"],
+                "type": row["type"],
+                "source": row["source"],
+                "file_refs": row["file_refs"],
+                "times_accessed": row["times_accessed"],
+                "created_at": row["created_at"]
+            })
+
+        conn.close()
+        return results
+
+    def copy_memory_to_branch(self, memory: dict, target_branch_id: int) -> int:
+        """Copy a memory to a different branch (for merge consolidation)."""
+        conn = self._connect()
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            INSERT INTO memories
+            (project_id, branch_id, question, answer, type, source, file_refs, times_accessed)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            memory["project_id"],
+            target_branch_id,
+            memory["question"],
+            memory["answer"],
+            memory["type"],
+            memory["source"],
+            memory["file_refs"],
+            memory.get("times_accessed", 0)
+        ))
+
+        memory_id = cursor.lastrowid
+        conn.commit()
+        conn.close()
+        return memory_id
+
+    def get_project_by_id(self, project_id: int) -> Optional[dict]:
+        """Get project by ID."""
+        conn = self._connect()
+        cursor = conn.cursor()
+
+        cursor.execute("""
+            SELECT id, name, git_remote, local_path, created_at, updated_at
+            FROM projects WHERE id = ?
+        """, (project_id,))
+
+        row = cursor.fetchone()
+        conn.close()
+
+        if row:
+            return {
+                "id": row["id"],
+                "name": row["name"],
+                "git_remote": row["git_remote"],
+                "local_path": row["local_path"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"]
             }
         return None
