@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
 """
-Claude Memory - MCP Server for persistent project memory.
-
-This is an executable MCP server that provides memory_search and memory_remember
-tools to Claude. It runs via stdio transport - Claude executes this script directly.
+Claude Memory - MCP Server and Hook Handler for persistent project memory.
 
 Usage:
-    chmod +x claude-memory
-    # Register in ~/.claude.json mcpServers
+    claude-memory                      # MCP server mode (default)
+    claude-memory hook session-start   # Handle SessionStart hook
+    claude-memory hook pre-tool        # Handle PreToolUse hook
+    claude-memory hook post-tool       # Handle PostToolUse hook
+    claude-memory hook session-end     # Handle SessionEnd hook
+    claude-memory search <query>       # CLI: search memories
+    claude-memory add <question> <answer>  # CLI: add memory
 """
 
 import json
 import os
 import sys
+import hashlib
+import subprocess
 from pathlib import Path
 from datetime import datetime
 from typing import Optional
+from collections import defaultdict
 
 # Add lib directory to path
 SCRIPT_DIR = Path(__file__).parent.parent
@@ -24,35 +29,116 @@ sys.path.insert(0, str(SCRIPT_DIR / "lib"))
 from db import MemoryDB
 from search import MemorySearch
 
-# Initialize database and search
+# Initialize paths
 MEMORY_ROOT = Path(os.environ.get("CLAUDE_MEMORY_ROOT", Path.home() / ".claude-memory"))
-db = MemoryDB(MEMORY_ROOT / "memory.db")
-search = MemorySearch(db)
 
 
-def get_project_id() -> int:
-    """Get or create project ID based on current working directory."""
-    cwd = os.getcwd()
+def get_db() -> MemoryDB:
+    """Get database instance."""
+    db = MemoryDB(MEMORY_ROOT / "memory.db")
+    db.init_schema()
+    return db
 
-    # Try to get git remote for project identification
+
+def get_search(db: MemoryDB) -> MemorySearch:
+    """Get search instance."""
+    return MemorySearch(db)
+
+
+def get_config() -> dict:
+    """Load configuration."""
+    config_path = MEMORY_ROOT / "config.json"
+    if config_path.exists():
+        try:
+            return json.loads(config_path.read_text())
+        except Exception:
+            pass
+    return {}
+
+
+def get_git_info(cwd: str) -> tuple[Optional[str], Optional[str]]:
+    """Get git remote and branch for a directory."""
     git_remote = None
+    git_branch = None
     try:
-        import subprocess
         result = subprocess.run(
             ["git", "remote", "get-url", "origin"],
             capture_output=True, text=True, cwd=cwd
         )
         if result.returncode == 0:
             git_remote = result.stdout.strip()
+
+        result = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True, cwd=cwd
+        )
+        if result.returncode == 0:
+            git_branch = result.stdout.strip()
     except Exception:
         pass
+    return git_remote, git_branch
 
+
+def get_project_id(db: MemoryDB, cwd: Optional[str] = None) -> int:
+    """Get or create project ID based on directory."""
+    cwd = cwd or os.getcwd()
+    git_remote, _ = get_git_info(cwd)
     return db.get_or_create_project(git_remote=git_remote, local_path=cwd)
 
 
+def compute_file_hash(file_path: str) -> Optional[str]:
+    """Compute SHA256 hash of file contents."""
+    if not file_path:
+        return None
+    try:
+        path = Path(file_path)
+        if not path.is_absolute():
+            path = Path(os.getcwd()) / path
+        if path.exists() and path.is_file():
+            content = path.read_bytes()
+            return hashlib.sha256(content).hexdigest()[:12]
+    except Exception:
+        pass
+    return None
+
+
+def check_staleness(file_refs: list) -> list:
+    """Check which file references are stale."""
+    if not file_refs:
+        return []
+    if isinstance(file_refs, str):
+        try:
+            file_refs = json.loads(file_refs)
+        except json.JSONDecodeError:
+            return []
+
+    result = []
+    for ref in file_refs:
+        file_path = ref.get("file", "")
+        stored_hash = ref.get("hash", "")
+        reason = ref.get("reason", "")
+        current_hash = compute_file_hash(file_path)
+
+        if not stored_hash:
+            stale = False
+        elif current_hash is None:
+            stale = True
+        else:
+            stale = stored_hash != current_hash
+
+        result.append({"file": file_path, "reason": reason, "stale": stale})
+    return result
+
+
+# =============================================================================
+# MCP Tool Handlers
+# =============================================================================
+
 def memory_search(query: str) -> dict:
     """Search for relevant context from prior sessions."""
-    project_id = get_project_id()
+    db = get_db()
+    search = get_search(db)
+    project_id = get_project_id(db)
     results = search.search(query, project_id, limit=10)
 
     return {
@@ -72,7 +158,8 @@ def memory_search(query: str) -> dict:
 
 def memory_remember(memories: list[dict]) -> dict:
     """Store knowledge for future sessions."""
-    project_id = get_project_id()
+    db = get_db()
+    project_id = get_project_id(db)
     stored = []
 
     for mem in memories:
@@ -83,16 +170,12 @@ def memory_remember(memories: list[dict]) -> dict:
         if not question or not answer:
             continue
 
-        # Compute file hashes for references
         file_refs = []
         for ref in references:
-            file_path = ref.get("file", "")
-            reason = ref.get("reason", "")
-            file_hash = compute_file_hash(file_path)
             file_refs.append({
-                "file": file_path,
-                "reason": reason,
-                "hash": file_hash
+                "file": ref.get("file", ""),
+                "reason": ref.get("reason", ""),
+                "hash": compute_file_hash(ref.get("file", ""))
             })
 
         memory_id = db.add_memory(
@@ -105,88 +188,201 @@ def memory_remember(memories: list[dict]) -> dict:
         )
         stored.append({"id": memory_id, "question": question})
 
+    return {"stored": len(stored), "memories": stored}
+
+
+# =============================================================================
+# Hook Handlers
+# =============================================================================
+
+def hook_session_start(input_data: dict) -> dict:
+    """Handle SessionStart hook - inject prior knowledge."""
+    db = get_db()
+    cwd = input_data.get("cwd") or os.getcwd()
+    project_id = get_project_id(db, cwd)
+
+    # Get recent high-value memories
+    memories = db.get_all_memories(project_id, limit=5)
+
+    if not memories:
+        return {}
+
+    lines = ["## Project Memory - Prior Knowledge\n"]
+    for m in memories:
+        q = m["question"]
+        a = m["answer"][:200]
+        lines.append(f"- **{q}**: {a}")
+    lines.append("\n*Use memory_search for more context, memory_remember to store findings.*")
+
     return {
-        "stored": len(stored),
-        "memories": stored
-    }
-
-
-def check_staleness(file_refs: list) -> list:
-    """Check which file references are stale."""
-    if not file_refs:
-        return []
-
-    if isinstance(file_refs, str):
-        try:
-            file_refs = json.loads(file_refs)
-        except json.JSONDecodeError:
-            return []
-
-    result = []
-    for ref in file_refs:
-        file_path = ref.get("file", "")
-        stored_hash = ref.get("hash", "")
-        reason = ref.get("reason", "")
-
-        current_hash = compute_file_hash(file_path)
-
-        # Determine staleness:
-        # - If no stored hash, can't determine (False)
-        # - If file doesn't exist, it's stale (True)
-        # - If hashes differ, it's stale (True)
-        if not stored_hash:
-            stale = False
-        elif current_hash is None:
-            stale = True  # File doesn't exist anymore
-        else:
-            stale = stored_hash != current_hash
-
-        result.append({
-            "file": file_path,
-            "reason": reason,
-            "stale": stale
-        })
-
-    return result
-
-
-def compute_file_hash(file_path: str) -> Optional[str]:
-    """Compute SHA256 hash of file contents."""
-    if not file_path:
-        return None
-
-    try:
-        path = Path(file_path)
-        if not path.is_absolute():
-            path = Path(os.getcwd()) / path
-
-        if path.exists() and path.is_file():
-            import hashlib
-            content = path.read_bytes()
-            return hashlib.sha256(content).hexdigest()[:12]
-    except Exception:
-        pass
-
-    return None
-
-
-# MCP Protocol Implementation
-def handle_initialize(params: dict) -> dict:
-    """Handle MCP initialize request."""
-    return {
-        "protocolVersion": "2024-11-05",
-        "capabilities": {
-            "tools": {}
-        },
-        "serverInfo": {
-            "name": "claude-memory",
-            "version": "0.1.0"
+        "hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": "\n".join(lines)
         }
     }
 
 
+def hook_pre_tool(input_data: dict) -> dict:
+    """Handle PreToolUse hook - detect churn, provide memory hints."""
+    tool_name = input_data.get("tool_name", "")
+    tool_input = input_data.get("tool_input", {})
+    session_id = input_data.get("session_id", "unknown")
+
+    # Only track certain tools
+    if tool_name not in ("Grep", "Read", "WebSearch", "WebFetch", "Glob"):
+        return {}
+
+    # Extract key identifier
+    if tool_name == "Grep":
+        tool_key = tool_input.get("pattern", "") if isinstance(tool_input, dict) else str(tool_input)
+    elif tool_name == "Read":
+        tool_key = tool_input.get("file_path", "") if isinstance(tool_input, dict) else str(tool_input)
+    elif tool_name == "WebSearch":
+        tool_key = tool_input.get("query", "") if isinstance(tool_input, dict) else str(tool_input)
+    elif tool_name == "Glob":
+        tool_key = tool_input.get("pattern", "") if isinstance(tool_input, dict) else str(tool_input)
+    else:
+        tool_key = str(tool_input)[:100]
+
+    if not tool_key:
+        return {}
+
+    # Track in session file
+    track_dir = MEMORY_ROOT / "sessions" / "tracking"
+    track_dir.mkdir(parents=True, exist_ok=True)
+    track_file = track_dir / f"{session_id}.jsonl"
+
+    # Count previous occurrences
+    prev_count = 0
+    if track_file.exists():
+        for line in track_file.read_text().splitlines():
+            try:
+                entry = json.loads(line)
+                if entry.get("tool") == tool_name and entry.get("key") == tool_key:
+                    prev_count += 1
+            except Exception:
+                pass
+
+    # Log this call
+    with open(track_file, "a") as f:
+        f.write(json.dumps({
+            "ts": datetime.now().isoformat(),
+            "tool": tool_name,
+            "key": tool_key
+        }) + "\n")
+
+    # Churn detection (3+ repeats)
+    if prev_count >= 2:
+        warning = (
+            f"[CHURN DETECTED] You have searched for '{tool_key}' {prev_count + 1} times "
+            f"in this session. Consider using memory_remember to store this finding."
+        )
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "additionalContext": warning
+            }
+        }
+
+    # For first use, check if we have relevant memories
+    if prev_count == 0 and tool_name in ("Grep", "WebSearch"):
+        db = get_db()
+        search = get_search(db)
+        project_id = get_project_id(db)
+        results = search.search(tool_key, project_id, limit=1)
+
+        if results and results[0].get("score", 0) > 0.5:
+            r = results[0]
+            hint = f"[MEMORY] Prior knowledge: {r['question']} → {r['answer'][:150]}"
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "additionalContext": hint
+                }
+            }
+
+    return {}
+
+
+def hook_post_tool(input_data: dict) -> dict:
+    """Handle PostToolUse hook - optionally capture research."""
+    config = get_config()
+    if not config.get("auto_capture_research", False):
+        return {}
+
+    tool_name = input_data.get("tool_name", "")
+    tool_input = input_data.get("tool_input", {})
+    tool_output = input_data.get("tool_output", "")
+
+    # Only capture from research-like tools
+    if tool_name not in ("WebSearch", "WebFetch", "Task"):
+        if tool_name == "Grep":
+            input_str = str(tool_input)
+            if not any(kw in input_str.lower() for kw in ("readme", "doc", "how", "what", "why", "config")):
+                return {}
+        elif tool_name == "Read":
+            input_str = str(tool_input)
+            if not any(input_str.endswith(ext) for ext in (".md", ".txt", ".json", ".yaml", ".toml")):
+                return {}
+        else:
+            return {}
+
+    # Skip small outputs
+    if len(str(tool_output)) < 100:
+        return {}
+
+    # Skip errors
+    output_str = str(tool_output)
+    if output_str.lower().startswith(("error", "failed", "not found")):
+        return {}
+
+    # Note: Full auto-capture would use claude -p here, but that's expensive
+    # For now, just return empty - the MCP tool is the primary interface
+    return {}
+
+
+def hook_session_end(input_data: dict) -> dict:
+    """Handle SessionEnd hook - save transcript."""
+    session_id = input_data.get("session_id", "")
+    if not session_id:
+        return {}
+
+    # Save transcript
+    sessions_dir = MEMORY_ROOT / "sessions"
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    transcript_file = sessions_dir / f"{session_id}_{timestamp}.json"
+
+    try:
+        transcript_file.write_text(json.dumps(input_data, indent=2))
+    except Exception:
+        pass
+
+    # Clean up tracking file
+    track_file = MEMORY_ROOT / "sessions" / "tracking" / f"{session_id}.jsonl"
+    if track_file.exists():
+        try:
+            track_file.unlink()
+        except Exception:
+            pass
+
+    return {}
+
+
+# =============================================================================
+# MCP Server
+# =============================================================================
+
+def handle_initialize(params: dict) -> dict:
+    return {
+        "protocolVersion": "2024-11-05",
+        "capabilities": {"tools": {}},
+        "serverInfo": {"name": "claude-memory", "version": "0.1.0"}
+    }
+
+
 def handle_tools_list(params: dict) -> dict:
-    """Handle MCP tools/list request."""
     return {
         "tools": [
             {
@@ -199,19 +395,11 @@ Use this when:
 - Looking for decisions made in previous sessions
 
 Returns matching memories with relevance scores.
-Each result includes:
-- question/answer
-- references: files that support this answer (with reasons)
-- staleness: which referenced files have changed since recording
-
-Results with stale references should be verified before relying on them.""",
+Results with stale references should be verified.""",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "query": {
-                            "type": "string",
-                            "description": "Search query - what are you looking for?"
-                        }
+                        "query": {"type": "string", "description": "Search query"}
                     },
                     "required": ["query"]
                 }
@@ -225,45 +413,19 @@ Use this to record:
 - Hard-won research findings
 - Project conventions and patterns
 
-Each memory should include:
-- question: What question does this answer?
-- answer: The concise answer/finding
-- references: List of relevant files with reasons (optional but recommended)
-
-Example:
-[
-  {
-    "question": "What testing framework does this project use?",
-    "answer": "Jest with React Testing Library",
-    "references": [
-      {"file": "jest.config.js", "reason": "Jest configuration"},
-      {"file": "src/setupTests.ts", "reason": "RTL setup"}
-    ]
-  }
-]
-
-NOTE: Your tool usage is monitored for churn detection. If you find yourself
-searching for the same thing repeatedly, use this tool to record the answer.""",
+NOTE: Your tool usage is monitored for churn. If you search for the same thing repeatedly, record the answer here.""",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "memories": {
                             "type": "array",
-                            "description": "List of memories to store",
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "question": {
-                                        "type": "string",
-                                        "description": "What question does this answer?"
-                                    },
-                                    "answer": {
-                                        "type": "string",
-                                        "description": "The concise answer/finding"
-                                    },
+                                    "question": {"type": "string"},
+                                    "answer": {"type": "string"},
                                     "references": {
                                         "type": "array",
-                                        "description": "Files that support this answer",
                                         "items": {
                                             "type": "object",
                                             "properties": {
@@ -285,7 +447,6 @@ searching for the same thing repeatedly, use this tool to record the answer.""",
 
 
 def handle_tools_call(params: dict) -> dict:
-    """Handle MCP tools/call request."""
     tool_name = params.get("name")
     arguments = params.get("arguments", {})
 
@@ -295,26 +456,16 @@ def handle_tools_call(params: dict) -> dict:
         elif tool_name == "memory_remember":
             result = memory_remember(arguments.get("memories", []))
         else:
-            return {
-                "content": [{"type": "text", "text": f"Unknown tool: {tool_name}"}],
-                "isError": True
-            }
+            return {"content": [{"type": "text", "text": f"Unknown tool: {tool_name}"}], "isError": True}
 
-        return {
-            "content": [{"type": "text", "text": json.dumps(result, indent=2)}],
-            "isError": False
-        }
+        return {"content": [{"type": "text", "text": json.dumps(result, indent=2)}], "isError": False}
     except Exception as e:
-        return {
-            "content": [{"type": "text", "text": f"Error: {str(e)}"}],
-            "isError": True
-        }
+        return {"content": [{"type": "text", "text": f"Error: {str(e)}"}], "isError": True}
 
 
-def main():
-    """Main MCP server loop - reads JSON-RPC from stdin, writes to stdout."""
-    # Ensure db is initialized
-    db.init_schema()
+def run_mcp_server():
+    """Run as MCP server (stdio)."""
+    db = get_db()
 
     while True:
         try:
@@ -330,7 +481,7 @@ def main():
             if method == "initialize":
                 result = handle_initialize(params)
             elif method == "notifications/initialized":
-                continue  # No response needed for notifications
+                continue
             elif method == "tools/list":
                 result = handle_tools_list(params)
             elif method == "tools/call":
@@ -339,28 +490,86 @@ def main():
                 result = None
 
             if request_id is not None and result is not None:
-                response = {
-                    "jsonrpc": "2.0",
-                    "id": request_id,
-                    "result": result
-                }
+                response = {"jsonrpc": "2.0", "id": request_id, "result": result}
                 sys.stdout.write(json.dumps(response) + "\n")
                 sys.stdout.flush()
 
         except json.JSONDecodeError:
             continue
         except Exception as e:
-            if request_id is not None:
+            if 'request_id' in dir() and request_id is not None:
                 error_response = {
                     "jsonrpc": "2.0",
                     "id": request_id,
-                    "error": {
-                        "code": -32603,
-                        "message": str(e)
-                    }
+                    "error": {"code": -32603, "message": str(e)}
                 }
                 sys.stdout.write(json.dumps(error_response) + "\n")
                 sys.stdout.flush()
+
+
+# =============================================================================
+# CLI
+# =============================================================================
+
+def cli_search(query: str):
+    """CLI: Search memories."""
+    result = memory_search(query)
+    if not result["results"]:
+        print("No memories found.")
+        return
+
+    for r in result["results"]:
+        print(f"\n[{r['score']:.2f}] {r['question']}")
+        print(f"  → {r['answer']}")
+        if r.get("references"):
+            for ref in r["references"]:
+                stale = " [STALE]" if ref.get("stale") else ""
+                print(f"    • {ref['file']}: {ref['reason']}{stale}")
+
+
+def cli_add(question: str, answer: str):
+    """CLI: Add a memory."""
+    result = memory_remember([{"question": question, "answer": answer}])
+    print(f"Stored {result['stored']} memory.")
+
+
+def print_usage():
+    print(__doc__)
+
+
+def main():
+    args = sys.argv[1:]
+
+    if not args:
+        # Default: MCP server mode
+        run_mcp_server()
+    elif args[0] == "hook" and len(args) >= 2:
+        # Hook mode: read JSON from stdin, write JSON to stdout
+        hook_name = args[1]
+        input_data = json.load(sys.stdin)
+
+        handlers = {
+            "session-start": hook_session_start,
+            "pre-tool": hook_pre_tool,
+            "post-tool": hook_post_tool,
+            "session-end": hook_session_end,
+        }
+
+        handler = handlers.get(hook_name)
+        if handler:
+            result = handler(input_data)
+            print(json.dumps(result))
+        else:
+            print(json.dumps({"error": f"Unknown hook: {hook_name}"}))
+    elif args[0] == "search" and len(args) >= 2:
+        cli_search(" ".join(args[1:]))
+    elif args[0] == "add" and len(args) >= 3:
+        cli_add(args[1], " ".join(args[2:]))
+    elif args[0] in ("-h", "--help", "help"):
+        print_usage()
+    else:
+        print_usage()
+        sys.exit(1)
 
 
 if __name__ == "__main__":

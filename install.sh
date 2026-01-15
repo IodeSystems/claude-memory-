@@ -59,7 +59,7 @@ fi
 # Create directory structure
 echo ""
 echo -e "${YELLOW}Creating directory structure...${NC}"
-mkdir -p "$INSTALL_DIR"/{bin,lib,hooks,sessions}
+mkdir -p "$INSTALL_DIR"/{bin,lib,sessions}
 echo -e "  ${GREEN}✓${NC} Created $INSTALL_DIR"
 
 # Copy files
@@ -75,12 +75,7 @@ echo -e "  ${GREEN}✓${NC} Installed bin/claude-memory"
 cp "$SCRIPT_DIR/lib/"*.py "$INSTALL_DIR/lib/"
 echo -e "  ${GREEN}✓${NC} Installed lib/*.py"
 
-# Copy hooks if they exist
-if [ -d "$SCRIPT_DIR/hooks" ] && [ "$(ls -A "$SCRIPT_DIR/hooks" 2>/dev/null)" ]; then
-    cp "$SCRIPT_DIR/hooks/"* "$INSTALL_DIR/hooks/" 2>/dev/null || true
-    chmod +x "$INSTALL_DIR/hooks/"*.sh 2>/dev/null || true
-    echo -e "  ${GREEN}✓${NC} Installed hooks"
-fi
+# Hooks are now handled by bin/claude-memory subcommands
 
 # Create default config
 if [ ! -f "$INSTALL_DIR/config.json" ]; then
@@ -211,14 +206,14 @@ echo -e "${YELLOW}Registering hooks (optional)...${NC}"
 CLAUDE_SETTINGS="$HOME/.claude/settings.json"
 
 if [ "$HAS_JQ" = true ]; then
-    # Create hooks configuration
+    # Create hooks configuration using Python subcommands
     HOOKS_CONFIG=$(cat << EOF
 {
   "hooks": {
     "SessionStart": [{
       "hooks": [{
         "type": "command",
-        "command": "$INSTALL_DIR/hooks/session-start.sh",
+        "command": "$PYTHON_PATH $INSTALL_DIR/bin/claude-memory hook session-start",
         "timeout": 5000
       }]
     }],
@@ -226,7 +221,7 @@ if [ "$HAS_JQ" = true ]; then
       "matcher": "Grep|Read|WebSearch|WebFetch|Glob",
       "hooks": [{
         "type": "command",
-        "command": "$INSTALL_DIR/hooks/pre-tool.sh",
+        "command": "$PYTHON_PATH $INSTALL_DIR/bin/claude-memory hook pre-tool",
         "timeout": 2000
       }]
     }],
@@ -234,14 +229,14 @@ if [ "$HAS_JQ" = true ]; then
       "matcher": "Grep|Read|WebSearch|WebFetch",
       "hooks": [{
         "type": "command",
-        "command": "$INSTALL_DIR/hooks/post-tool.sh",
+        "command": "$PYTHON_PATH $INSTALL_DIR/bin/claude-memory hook post-tool",
         "timeout": 5000
       }]
     }],
     "SessionEnd": [{
       "hooks": [{
         "type": "command",
-        "command": "$INSTALL_DIR/hooks/session-end.sh",
+        "command": "$PYTHON_PATH $INSTALL_DIR/bin/claude-memory hook session-end",
         "timeout": 10000
       }]
     }]

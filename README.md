@@ -90,10 +90,10 @@ The system includes Claude Code hooks for background functionality:
 
 | Hook | Purpose |
 |------|---------|
-| `session-start.sh` | Detect project, inject prior knowledge |
-| `session-end.sh` | Save transcript, optional analysis |
-| `pre-tool.sh` | Churn detection, memory hints |
-| `post-tool.sh` | Research capture (if enabled) |
+| `hook session-start` | Detect project, inject prior knowledge |
+| `hook session-end` | Save transcript, optional analysis |
+| `hook pre-tool` | Churn detection, memory hints |
+| `hook post-tool` | Research capture (if enabled) |
 
 To enable hooks, add to `~/.claude/settings.json`:
 
@@ -103,7 +103,7 @@ To enable hooks, add to `~/.claude/settings.json`:
     "SessionStart": [{
       "hooks": [{
         "type": "command",
-        "command": "~/.claude-memory/hooks/session-start.sh",
+        "command": "~/.claude-memory/venv/bin/python3 ~/.claude-memory/bin/claude-memory hook session-start",
         "timeout": 5000
       }]
     }],
@@ -111,7 +111,7 @@ To enable hooks, add to `~/.claude/settings.json`:
       "matcher": "Grep|Read|WebSearch|WebFetch|Glob",
       "hooks": [{
         "type": "command",
-        "command": "~/.claude-memory/hooks/pre-tool.sh",
+        "command": "~/.claude-memory/venv/bin/python3 ~/.claude-memory/bin/claude-memory hook pre-tool",
         "timeout": 2000
       }]
     }],
@@ -119,14 +119,14 @@ To enable hooks, add to `~/.claude/settings.json`:
       "matcher": "Grep|Read|WebSearch|WebFetch",
       "hooks": [{
         "type": "command",
-        "command": "~/.claude-memory/hooks/post-tool.sh",
+        "command": "~/.claude-memory/venv/bin/python3 ~/.claude-memory/bin/claude-memory hook post-tool",
         "timeout": 5000
       }]
     }],
     "SessionEnd": [{
       "hooks": [{
         "type": "command",
-        "command": "~/.claude-memory/hooks/session-end.sh",
+        "command": "~/.claude-memory/venv/bin/python3 ~/.claude-memory/bin/claude-memory hook session-end",
         "timeout": 10000
       }]
     }]
@@ -142,15 +142,10 @@ To enable hooks, add to `~/.claude/settings.json`:
 ├── config.json         # Configuration
 ├── sessions/           # Session transcripts
 ├── bin/
-│   └── claude-memory   # MCP server executable
+│   └── claude-memory   # MCP server + hook handler
 ├── lib/
 │   ├── db.py           # Database operations
 │   └── search.py       # Search implementation
-├── hooks/
-│   ├── session-start.sh
-│   ├── session-end.sh
-│   ├── pre-tool.sh
-│   └── post-tool.sh
 └── venv/               # Python virtual environment
 ```
 
