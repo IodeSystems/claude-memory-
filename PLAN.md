@@ -477,13 +477,30 @@ class BM25Metric(SearchMetric):
         # FTS5 BM25 score, normalized
         ...
 
-class VectorMetric(SearchMetric):
-    name = "vector"
-    weight = 0.8
+class Model2VecMetric(SearchMetric):
+    """Lightweight semantic similarity using Model2Vec.
+
+    Model2Vec distills sentence-transformers into tiny static embeddings:
+    - ~10MB model size (vs 600MB for sentence-transformers)
+    - <5ms inference (vs 50-100ms + 3s cold start)
+    - No PyTorch dependency at runtime
+    - Handles semantic variations: "login" ↔ "authentication", "DB" ↔ "database"
+
+    Install: pip install model2vec
+    Model: potion-base-8M (~8MB, good quality/size tradeoff)
+    """
+    name = "model2vec"
+    weight = 0.6
+
+    def __init__(self):
+        from model2vec import StaticModel
+        self.model = StaticModel.from_pretrained("minishlab/potion-base-8M")
 
     def score(self, query: str, memory: Memory) -> float:
-        # Cosine similarity from embeddings
-        ...
+        # Compute cosine similarity between query and memory question+answer
+        query_emb = self.model.encode(query)
+        memory_emb = self.model.encode(f"{memory.question} {memory.answer}")
+        return cosine_similarity(query_emb, memory_emb)
 
 class RecencyMetric(SearchMetric):
     name = "recency"
@@ -535,13 +552,28 @@ Configuration in `config.json`:
 {
   "search_metrics": [
     {"name": "bm25", "weight": 1.0, "enabled": true},
-    {"name": "vector", "weight": 0.8, "enabled": false},
+    {"name": "model2vec", "weight": 0.6, "enabled": true},
     {"name": "recency", "weight": 0.3, "enabled": true},
     {"name": "frequency", "weight": 0.2, "enabled": true},
     {"name": "reliability", "weight": 0.4, "enabled": true}
   ]
 }
 ```
+
+### Why Model2Vec over Sentence-Transformers
+
+| Aspect | Sentence-Transformers | Model2Vec |
+|--------|----------------------|-----------|
+| Model size | ~600MB (with PyTorch) | ~10MB |
+| Inference | 50-100ms + 3s cold start | <5ms |
+| Dependencies | PyTorch, transformers | Lightweight |
+| Quality | Excellent | Good (90-95% of full model) |
+
+Model2Vec handles semantic variations that BM25 misses:
+- "login" ↔ "authentication"
+- "DB schema" ↔ "database models"
+- "config" ↔ "settings" ↔ "configuration"
+- Typos and word variations
 
 ## Directory Structure
 
@@ -573,12 +605,23 @@ Configuration in `config.json`:
 # install.sh
 
 # 1. Create directory structure
-# 2. Install Python dependencies (fastmcp, sqlite-vec optional)
-# 3. Initialize database
-# 4. Register MCP server in ~/.claude.json or .mcp.json
-# 5. Register hooks in ~/.claude/settings.json
-# 6. Pull Ollama model if available (optional)
+# 2. Install Python dependencies:
+#    - fastmcp (MCP server framework)
+#    - model2vec (lightweight semantic search, ~10MB)
+# 3. Initialize database with FTS5
+# 4. Download Model2Vec model (potion-base-8M)
+# 5. Register MCP server in ~/.claude.json
+# 6. Register hooks in ~/.claude/settings.json
 ```
+
+### Python Dependencies
+
+```
+fastmcp>=0.1.0       # MCP server framework
+model2vec>=0.1.0     # Lightweight embeddings (~10MB)
+```
+
+Total additional disk space: ~15-20MB (vs 600MB+ for sentence-transformers)
 
 ## Implementation Phases
 
@@ -652,13 +695,21 @@ Configuration in `config.json`:
 
 1. **Haiku via `claude -p`**: Use Claude CLI for classification/analysis instead of direct API calls. This leverages existing auth and avoids API key management.
 
-2. **Pluggable search metrics**: BM25 is the starting point, but the architecture supports multiple ranking signals:
-   - BM25 (keyword matching)
-   - Vector similarity (Ollama embeddings, optional)
-   - Recency weighting
-   - Access frequency
-   - Custom metrics (pluggable)
+2. **Model2Vec for semantic search**: Use Model2Vec (potion-base-8M) instead of sentence-transformers:
+   - 10MB vs 600MB dependencies
+   - <5ms vs 50-100ms + cold start
+   - Handles "login" ↔ "authentication" variations
+   - Install: `pip install model2vec`
 
-3. **Churn response**: When churn detected, modify the tool input or inject context to communicate "you should record this finding." Don't block, but make it clear.
+3. **Pluggable search metrics**: Multiple ranking signals combined:
+   - BM25 (keyword matching) - weight 1.0
+   - Model2Vec (semantic similarity) - weight 0.6
+   - Recency (newer = better) - weight 0.3
+   - Frequency (often accessed = important) - weight 0.2
+   - Reliability (user > claude > auto) - weight 0.4
 
-4. **All memories are project-scoped**: No global memories. Each project maintains its own knowledge base.
+4. **Churn response**: When churn detected, inject `additionalContext` to communicate "you should record this finding." Don't block, but make it clear.
+
+5. **All memories are project-scoped**: No global memories. Each project maintains its own knowledge base.
+
+6. **File references with reasons**: Each memory includes referenced files with explanations, enabling staleness detection and verification.
