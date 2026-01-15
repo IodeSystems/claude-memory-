@@ -8,6 +8,25 @@ Reduce wasted work by making Claude's research pay off across sessions:
 3. **Detect churn** - Notice when Claude is spinning on the same problem
 4. **Log everything** - Enable post-session analysis
 
+## Usefulness Assessment
+
+**High confidence value (80%+):**
+- User preferences ("I prefer X") - asked every session otherwise
+- Project decisions ("We chose X because Y") - context that's hard to rediscover
+- Non-obvious locations ("Config is in unusual place") - saves exploration time
+
+**Medium confidence (50-70%):**
+- Churn detection - will Claude actually respond to warnings?
+- Auto-capture quality - Haiku extraction may be noisy
+
+**Lower confidence (30-50%):**
+- Research capture - most research is session-specific, not reusable
+- Branch merge consolidation - complex edge cases
+
+**Overall estimate: 60-70% useful.** The Q&A + preferences alone justify the project. Auto-capture and churn detection are experiments.
+
+**Key insight:** File references with reasons make memories verifiable and contextual. Claude can say "based on src/auth/oauth.ts" and user can check if that's still accurate.
+
 ## Architecture Overview
 
 ```
@@ -55,7 +74,29 @@ def memory_search(query: str) -> dict:
     - Looking for decisions made in previous sessions
 
     Returns matching memories with relevance scores.
-    Results marked [STALE] may reference changed files.
+    Each result includes:
+    - question/answer
+    - references: files that support this answer (with reasons)
+    - staleness: which referenced files have changed since recording
+
+    Example response:
+    {
+      "results": [
+        {
+          "question": "How does authentication work?",
+          "answer": "Uses PKCE OAuth flow with refresh tokens",
+          "references": [
+            {"file": "src/auth/oauth.ts", "reason": "Main OAuth implementation", "stale": false},
+            {"file": "src/auth/tokens.ts", "reason": "Token refresh logic", "stale": true}
+          ],
+          "score": 0.85,
+          "source": "claude",
+          "created": "2025-01-10"
+        }
+      ]
+    }
+
+    Results with stale references should be verified before relying on them.
     """
 ```
 
@@ -63,19 +104,41 @@ def memory_search(query: str) -> dict:
 
 ```python
 @mcp.tool()
-def memory_remember(memories: dict[str, str]) -> dict:
+def memory_remember(memories: list[dict]) -> dict:
     """Store knowledge for future sessions.
 
     Use this to record:
-    - User preferences and decisions (e.g., {"preferred testing framework": "Jest"})
-    - Hard-won research findings (e.g., {"OAuth implementation": "Uses PKCE flow in src/auth/"})
-    - Project conventions (e.g., {"error handling pattern": "Use Result type, not exceptions"})
+    - User preferences and decisions
+    - Hard-won research findings
+    - Project conventions and patterns
+
+    Each memory should include:
+    - question: What question does this answer?
+    - answer: The concise answer/finding
+    - references: List of relevant files with reasons (optional but recommended)
+
+    Example:
+    [
+      {
+        "question": "What testing framework does this project use?",
+        "answer": "Jest with React Testing Library",
+        "references": [
+          {"file": "jest.config.js", "reason": "Jest configuration"},
+          {"file": "src/setupTests.ts", "reason": "RTL setup"}
+        ]
+      },
+      {
+        "question": "User's preferred code style",
+        "answer": "Functional components, no classes, prefer hooks",
+        "references": []
+      }
+    ]
 
     NOTE: Your tool usage is monitored for churn detection. If you find yourself
     searching for the same thing repeatedly, use this tool to record the answer.
 
     Args:
-        memories: Dict mapping questions/topics to answers/findings
+        memories: List of memory objects with question, answer, and optional references
     """
 ```
 
@@ -99,13 +162,22 @@ CREATE TABLE memories (
     answer TEXT NOT NULL,          -- The answer/finding
     type TEXT DEFAULT 'general',   -- 'preference', 'research', 'convention', 'decision'
 
-    file_refs TEXT,                -- JSON [{path, hash}] for staleness
-    source TEXT,                   -- 'user', 'claude', 'analysis'
+    -- File references with reasons (for context and staleness)
+    -- JSON: [{"file": "path", "reason": "why relevant", "hash": "sha256"}]
+    file_refs TEXT,
+
+    source TEXT,                   -- 'user', 'claude', 'analysis', 'auto_capture'
     times_accessed INTEGER DEFAULT 0,
 
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Example file_refs:
+-- [
+--   {"file": "src/auth/oauth.ts", "reason": "Main OAuth implementation", "hash": "a1b2c3"},
+--   {"file": "src/auth/tokens.ts", "reason": "Token refresh logic", "hash": "d4e5f6"}
+-- ]
 
 -- FTS5 for search
 CREATE VIRTUAL TABLE memory_fts USING fts5(question, answer, content='memories');
