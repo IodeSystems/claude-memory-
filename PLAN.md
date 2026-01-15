@@ -172,13 +172,105 @@ CREATE TABLE branches (
 #    "You searched for 'auth flow' 2x already. Prior finding: Uses PKCE..."
 ```
 
-### PostToolUse Hook (Optional)
+### PostToolUse Hook (Research Capture)
 ```bash
 # 1. Log tool result to session transcript
-# 2. If research-like tool (WebSearch, WebFetch):
-#    - Use Haiku to classify if valuable
-#    - If valuable, suggest Claude use memory_remember
+# 2. If research-like tool (WebSearch, WebFetch, Grep, Read):
+#    - Quick heuristic check: Is this likely valuable research?
+#    - If yes, use `claude -p --model haiku` to extract key findings
+#    - Auto-store as memories (source='auto_capture')
+# 3. Track what was captured to avoid duplicates
 ```
+
+### Research Capture Logic
+
+Research is captured automatically via PostToolUse, not just when Claude explicitly calls `memory_remember`.
+
+```bash
+#!/bin/bash
+# capture-research.sh - Auto-capture research from tool results
+
+TOOL_NAME="$1"
+TOOL_INPUT="$2"
+TOOL_OUTPUT="$3"
+PROJECT_ID="$4"
+
+# Quick heuristic: Is this research-worthy?
+is_research_tool() {
+    case "$TOOL_NAME" in
+        WebSearch|WebFetch) return 0 ;;  # Always research
+        Grep)
+            # Research if searching docs, patterns, or broad queries
+            echo "$TOOL_INPUT" | grep -qiE '(readme|doc|how|what|why|pattern|config|setup)' && return 0
+            ;;
+        Read)
+            # Research if reading docs, config, or non-source files
+            echo "$TOOL_INPUT" | grep -qiE '\.(md|txt|json|yaml|toml|conf|ini|env\.example)$' && return 0
+            ;;
+        Task)
+            # Agent research tasks
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# Skip if not research-like
+is_research_tool || exit 0
+
+# Skip if output is too small (probably not valuable)
+[ ${#TOOL_OUTPUT} -lt 100 ] && exit 0
+
+# Skip if output is an error
+echo "$TOOL_OUTPUT" | grep -qiE '^(error|failed|not found)' && exit 0
+
+# Use Haiku to extract findings (async, don't block)
+claude -p --model haiku "
+Extract the key finding from this $TOOL_NAME result.
+
+QUERY/INPUT: $TOOL_INPUT
+RESULT (truncated): ${TOOL_OUTPUT:0:2000}
+
+If this contains a valuable, reusable fact about the codebase that would save time in future sessions, respond with JSON:
+{\"question\": \"<what question does this answer - be specific>\", \"answer\": \"<concise finding with file paths if relevant>\", \"worth_saving\": true}
+
+Examples of worth saving:
+- \"How does auth work?\" -> \"Uses PKCE OAuth flow, implemented in src/auth/oauth.ts\"
+- \"What testing framework?\" -> \"Jest with React Testing Library, config in jest.config.js\"
+- \"Database schema location\" -> \"Prisma schema at prisma/schema.prisma\"
+
+If this is routine, implementation-specific, or not reusable, respond with:
+{\"worth_saving\": false}
+" | {
+    read EXTRACTION
+    if echo "$EXTRACTION" | jq -e '.worth_saving == true' > /dev/null 2>&1; then
+        QUESTION=$(echo "$EXTRACTION" | jq -r '.question')
+        ANSWER=$(echo "$EXTRACTION" | jq -r '.answer')
+
+        # Check for duplicate before storing
+        EXISTING=$(python3 "$CLAUDE_MEMORY_ROOT/lib/db.py" search_exact "$PROJECT_ID" "$QUESTION")
+        if [ -z "$EXISTING" ]; then
+            python3 "$CLAUDE_MEMORY_ROOT/lib/db.py" add_memory \
+                "$PROJECT_ID" \
+                "$QUESTION" \
+                "$ANSWER" \
+                "research" \
+                "auto_capture"
+        fi
+    fi
+} &  # Run in background to not block
+```
+
+### Research Capture Sources
+
+| Source | When | Reliability |
+|--------|------|-------------|
+| `auto_capture` | PostToolUse extracts from tool results | Medium - Haiku may miss context |
+| `claude` | Claude explicitly calls `memory_remember` | High - Claude chose to save |
+| `user` | User manually adds via CLI | Highest - User verified |
+| `analysis` | SessionEnd batch analysis | Medium - Post-hoc extraction |
+
+The system stores the source so we can weight memories by reliability in search ranking.
 
 ### SessionEnd Hook
 ```bash
@@ -338,6 +430,21 @@ class FrequencyMetric(SearchMetric):
         # Boost frequently accessed memories
         return min(1.0, memory.times_accessed / 10)
 
+class SourceReliabilityMetric(SearchMetric):
+    name = "reliability"
+    weight = 0.4
+
+    # Higher = more reliable
+    SOURCE_WEIGHTS = {
+        'user': 1.0,         # User explicitly added
+        'claude': 0.9,       # Claude called memory_remember
+        'analysis': 0.6,     # Post-session extraction
+        'auto_capture': 0.5, # Real-time PostToolUse extraction
+    }
+
+    def score(self, query: str, memory: Memory) -> float:
+        return self.SOURCE_WEIGHTS.get(memory.source, 0.5)
+
 def hybrid_search(query: str, metrics: list[SearchMetric]) -> list[Memory]:
     """Combine multiple metrics using weighted sum."""
     memories = get_all_memories_for_project()
@@ -358,7 +465,8 @@ Configuration in `config.json`:
     {"name": "bm25", "weight": 1.0, "enabled": true},
     {"name": "vector", "weight": 0.8, "enabled": false},
     {"name": "recency", "weight": 0.3, "enabled": true},
-    {"name": "frequency", "weight": 0.2, "enabled": true}
+    {"name": "frequency", "weight": 0.2, "enabled": true},
+    {"name": "reliability", "weight": 0.4, "enabled": true}
   ]
 }
 ```
@@ -409,41 +517,55 @@ Configuration in `config.json`:
 - [ ] Write `install.sh` to register MCP server
 - [ ] Test: Claude can store and retrieve Q&A pairs
 
-### Phase 2: Session Logging
-- [ ] Add session_logs table
-- [ ] Implement SessionStart hook (log session start)
+### Phase 2: Session Logging + Project Detection
+- [ ] Add session_logs, projects, branches tables
+- [ ] Implement SessionStart hook (detect project/branch, log session)
 - [ ] Implement SessionEnd hook (save transcript)
 - [ ] Store tool calls in structured format
+- [ ] Scope memory queries to project
 
-### Phase 3: Churn Detection
+### Phase 3: Research Capture (PostToolUse)
+- [ ] Implement PostToolUse hook with research heuristics
+- [ ] Integrate `claude -p --model haiku` for extraction
+- [ ] Add duplicate detection before storing
+- [ ] Run extraction async (background) to not block
+- [ ] Test: WebSearch/Grep results auto-captured as memories
+
+### Phase 4: Churn Detection (PreToolUse)
 - [ ] Add churn_patterns table
 - [ ] Implement PreToolUse hook with churn detection
-- [ ] Inject warnings when churn detected
-- [ ] Update MCP tool docs to reference churn monitoring
+- [ ] Track tool calls within session for pattern matching
+- [ ] Inject `additionalContext` warnings when churn detected
+- [ ] Test: Repeated grep patterns trigger warning
 
-### Phase 4: Branch/Project Isolation
-- [ ] Add projects/branches tables
-- [ ] Detect git project/branch in SessionStart
-- [ ] Scope memory queries to project/branch
-- [ ] Implement branch merge detection and memory consolidation
+### Phase 5: Branch Isolation + Merge Detection
+- [ ] Implement branch hierarchy (parent_branch_id)
+- [ ] Query memories from current branch + ancestors
+- [ ] Detect branch merges on SessionStart
+- [ ] Consolidate memories when branches merge
 
-### Phase 5: Staleness Tracking
+### Phase 6: Staleness Tracking
 - [ ] Add file_refs column with hash storage
+- [ ] Extract file paths from research answers
 - [ ] Check hashes on memory retrieval
-- [ ] Mark stale memories in search results
+- [ ] Mark stale memories in search results with [STALE]
 
-### Phase 6: Post-Session Analysis (Optional)
-- [ ] Haiku-based session analysis
-- [ ] Extract unrecorded research
-- [ ] Suggest memories to add
+### Phase 7: Post-Session Analysis
+- [ ] SessionEnd runs `claude -p` analysis on full transcript
+- [ ] Extract missed research, preferences, decisions
+- [ ] Dedupe against existing memories
+- [ ] Store with source='analysis'
 
 ## Critical Files to Create
 
 1. `mcp/server.py` - FastMCP server with memory_search and memory_remember
 2. `lib/db.py` - Database initialization and CRUD
-3. `hooks/pre-tool.sh` - Churn detection and logging
-4. `hooks/session-end.sh` - Transcript saving
-5. `install.sh` - Installer
+3. `lib/search.py` - Pluggable search with multiple metrics
+4. `hooks/session-start.sh` - Project detection, session init
+5. `hooks/pre-tool.sh` - Churn detection and logging
+6. `hooks/post-tool.sh` - Research capture with Haiku extraction
+7. `hooks/session-end.sh` - Transcript saving and analysis
+8. `install.sh` - Installer
 
 ## Verification Plan
 
