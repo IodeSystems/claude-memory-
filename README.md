@@ -1,0 +1,201 @@
+# Claude Memory
+
+Persistent project memory for Claude Code. Reduces repeated work by remembering research, user preferences, and project decisions across sessions.
+
+## Features
+
+- **MCP Tools**: `memory_search` and `memory_remember` for explicit knowledge management
+- **Hybrid Search**: BM25 keyword matching + Model2Vec semantic similarity
+- **Churn Detection**: Warns when Claude repeats the same searches
+- **File Staleness**: Tracks file hashes to detect outdated knowledge
+- **Project Scoped**: Memories are isolated per git repository
+
+## Installation
+
+```bash
+git clone <repo>
+cd claude-memory
+./install.sh
+```
+
+The installer will:
+1. Create `~/.claude-memory/` directory
+2. Install Python dependencies (model2vec, numpy)
+3. Initialize the SQLite database
+4. Register the MCP server with Claude Code
+5. Set up environment variables
+
+## Usage
+
+### MCP Tools (Claude uses these directly)
+
+**memory_search** - Find relevant context from prior sessions:
+```
+Claude will search memory when:
+- Starting work on a familiar topic
+- Unsure about project conventions
+- Looking for past decisions
+```
+
+**memory_remember** - Store knowledge for future sessions:
+```
+Claude will store:
+- User preferences (coding style, tools)
+- Research findings (how things work)
+- Project decisions (why we chose X)
+```
+
+### Search Ranking
+
+Memories are ranked by multiple signals:
+- **BM25** (1.0): Keyword matching
+- **Model2Vec** (0.6): Semantic similarity ("login" ↔ "authentication")
+- **Recency** (0.3): Newer memories ranked higher
+- **Frequency** (0.2): Often-accessed memories boosted
+- **Reliability** (0.4): User > Claude > Auto-capture
+
+### Configuration
+
+Edit `~/.claude-memory/config.json`:
+
+```json
+{
+  "search_metrics": [
+    {"name": "bm25", "weight": 1.0, "enabled": true},
+    {"name": "model2vec", "weight": 0.6, "enabled": true},
+    {"name": "recency", "weight": 0.3, "enabled": true},
+    {"name": "frequency", "weight": 0.2, "enabled": true},
+    {"name": "reliability", "weight": 0.4, "enabled": true}
+  ],
+  "auto_capture_research": false,
+  "analyze_sessions": false
+}
+```
+
+### Optional Features
+
+**Auto-capture research** (`auto_capture_research: true`):
+- Automatically extracts findings from WebSearch, Grep, Read results
+- Uses `claude -p --model haiku` (costs money)
+- Runs async to not slow down Claude
+
+**Session analysis** (`analyze_sessions: true`):
+- Analyzes full session transcript at end
+- Extracts missed preferences/decisions
+- Uses `claude -p --model haiku` (costs money)
+
+## Hooks
+
+The system includes Claude Code hooks for background functionality:
+
+| Hook | Purpose |
+|------|---------|
+| `session-start.sh` | Detect project, inject prior knowledge |
+| `session-end.sh` | Save transcript, optional analysis |
+| `pre-tool.sh` | Churn detection, memory hints |
+| `post-tool.sh` | Research capture (if enabled) |
+
+To enable hooks, add to `~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{
+      "hooks": [{
+        "type": "command",
+        "command": "~/.claude-memory/hooks/session-start.sh",
+        "timeout": 5000
+      }]
+    }],
+    "PreToolUse": [{
+      "matcher": "Grep|Read|WebSearch|WebFetch|Glob",
+      "hooks": [{
+        "type": "command",
+        "command": "~/.claude-memory/hooks/pre-tool.sh",
+        "timeout": 2000
+      }]
+    }],
+    "PostToolUse": [{
+      "matcher": "Grep|Read|WebSearch|WebFetch",
+      "hooks": [{
+        "type": "command",
+        "command": "~/.claude-memory/hooks/post-tool.sh",
+        "timeout": 5000
+      }]
+    }],
+    "SessionEnd": [{
+      "hooks": [{
+        "type": "command",
+        "command": "~/.claude-memory/hooks/session-end.sh",
+        "timeout": 10000
+      }]
+    }]
+  }
+}
+```
+
+## File Structure
+
+```
+~/.claude-memory/
+├── memory.db           # SQLite database
+├── config.json         # Configuration
+├── sessions/           # Session transcripts
+├── bin/
+│   └── claude-memory   # MCP server executable
+├── lib/
+│   ├── db.py           # Database operations
+│   └── search.py       # Search implementation
+├── hooks/
+│   ├── session-start.sh
+│   ├── session-end.sh
+│   ├── pre-tool.sh
+│   └── post-tool.sh
+└── venv/               # Python virtual environment
+```
+
+## Database Schema
+
+```sql
+-- Memories (Q&A format)
+memories(
+  id, project_id, branch_id,
+  question, answer, type,
+  file_refs,  -- JSON [{file, reason, hash}]
+  source,     -- 'user', 'claude', 'analysis', 'auto_capture'
+  times_accessed, created_at
+)
+
+-- Projects (git repos or directories)
+projects(id, name, git_remote, local_path)
+
+-- Branches (for branch-specific knowledge)
+branches(id, project_id, name, parent_branch_id)
+```
+
+## Troubleshooting
+
+**MCP server not loading:**
+```bash
+# Check registration
+cat ~/.claude.json | jq '.mcpServers.memory'
+
+# Test manually
+echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | ~/.claude-memory/bin/claude-memory
+```
+
+**Search not finding results:**
+```bash
+# Check database
+sqlite3 ~/.claude-memory/memory.db "SELECT question, answer FROM memories LIMIT 5"
+```
+
+**Model2Vec not working:**
+```bash
+# Reinstall
+~/.claude-memory/venv/bin/pip install --force-reinstall model2vec
+```
+
+## License
+
+MIT

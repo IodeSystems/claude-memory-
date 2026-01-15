@@ -583,8 +583,8 @@ Model2Vec handles semantic variations that BM25 misses:
 ├── sessions/                 # Raw session transcripts (backup)
 │   └── {session_id}.jsonl
 ├── config.json
-├── mcp/
-│   └── server.py             # MCP server (FastMCP)
+├── bin/
+│   └── claude-memory         # Executable MCP server (#!/usr/bin/env python3)
 ├── hooks/
 │   ├── session-start.sh
 │   ├── pre-tool.sh
@@ -673,7 +673,7 @@ Total additional disk space: ~15-20MB (vs 600MB+ for sentence-transformers)
 
 ## Critical Files to Create
 
-1. `mcp/server.py` - FastMCP server with memory_search and memory_remember
+1. `bin/claude-memory` - Executable MCP server (single file, chmod +x)
 2. `lib/db.py` - Database initialization and CRUD
 3. `lib/search.py` - Pluggable search with multiple metrics
 4. `hooks/session-start.sh` - Project detection, session init
@@ -681,6 +681,23 @@ Total additional disk space: ~15-20MB (vs 600MB+ for sentence-transformers)
 6. `hooks/post-tool.sh` - Research capture with Haiku extraction
 7. `hooks/session-end.sh` - Transcript saving and analysis
 8. `install.sh` - Installer
+
+### MCP Registration
+
+The executable registers in `~/.claude.json`:
+```json
+{
+  "mcpServers": {
+    "memory": {
+      "command": "~/.claude-memory/bin/claude-memory",
+      "args": [],
+      "type": "stdio"
+    }
+  }
+}
+```
+
+Claude executes the script directly - no daemon, no separate process to manage.
 
 ## Verification Plan
 

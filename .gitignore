@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+venv/
+.venv/
+*.egg-info/
+
+# SQLite
+*.db
+*.db-journal
+
+# Session data
+sessions/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo

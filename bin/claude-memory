@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""
+Claude Memory - MCP Server for persistent project memory.
+
+This is an executable MCP server that provides memory_search and memory_remember
+tools to Claude. It runs via stdio transport - Claude executes this script directly.
+
+Usage:
+    chmod +x claude-memory
+    # Register in ~/.claude.json mcpServers
+"""
+
+import json
+import os
+import sys
+from pathlib import Path
+from datetime import datetime
+from typing import Optional
+
+# Add lib directory to path
+SCRIPT_DIR = Path(__file__).parent.parent
+sys.path.insert(0, str(SCRIPT_DIR / "lib"))
+
+from db import MemoryDB
+from search import MemorySearch
+
+# Initialize database and search
+MEMORY_ROOT = Path(os.environ.get("CLAUDE_MEMORY_ROOT", Path.home() / ".claude-memory"))
+db = MemoryDB(MEMORY_ROOT / "memory.db")
+search = MemorySearch(db)
+
+
+def get_project_id() -> int:
+    """Get or create project ID based on current working directory."""
+    cwd = os.getcwd()
+
+    # Try to get git remote for project identification
+    git_remote = None
+    try:
+        import subprocess
+        result = subprocess.run(
+            ["git", "remote", "get-url", "origin"],
+            capture_output=True, text=True, cwd=cwd
+        )
+        if result.returncode == 0:
+            git_remote = result.stdout.strip()
+    except Exception:
+        pass
+
+    return db.get_or_create_project(git_remote=git_remote, local_path=cwd)
+
+
+def memory_search(query: str) -> dict:
+    """Search for relevant context from prior sessions."""
+    project_id = get_project_id()
+    results = search.search(query, project_id, limit=10)
+
+    return {
+        "results": [
+            {
+                "question": r["question"],
+                "answer": r["answer"],
+                "references": check_staleness(r.get("file_refs", [])),
+                "score": round(r["score"], 3),
+                "source": r["source"],
+                "created": r["created_at"].split("T")[0] if r.get("created_at") else None,
+            }
+            for r in results
+        ]
+    }
+
+
+def memory_remember(memories: list[dict]) -> dict:
+    """Store knowledge for future sessions."""
+    project_id = get_project_id()
+    stored = []
+
+    for mem in memories:
+        question = mem.get("question", "").strip()
+        answer = mem.get("answer", "").strip()
+        references = mem.get("references", [])
+
+        if not question or not answer:
+            continue
+
+        # Compute file hashes for references
+        file_refs = []
+        for ref in references:
+            file_path = ref.get("file", "")
+            reason = ref.get("reason", "")
+            file_hash = compute_file_hash(file_path)
+            file_refs.append({
+                "file": file_path,
+                "reason": reason,
+                "hash": file_hash
+            })
+
+        memory_id = db.add_memory(
+            project_id=project_id,
+            question=question,
+            answer=answer,
+            memory_type="research",
+            source="claude",
+            file_refs=file_refs
+        )
+        stored.append({"id": memory_id, "question": question})
+
+    return {
+        "stored": len(stored),
+        "memories": stored
+    }
+
+
+def check_staleness(file_refs: list) -> list:
+    """Check which file references are stale."""
+    if not file_refs:
+        return []
+
+    if isinstance(file_refs, str):
+        try:
+            file_refs = json.loads(file_refs)
+        except json.JSONDecodeError:
+            return []
+
+    result = []
+    for ref in file_refs:
+        file_path = ref.get("file", "")
+        stored_hash = ref.get("hash", "")
+        reason = ref.get("reason", "")
+
+        current_hash = compute_file_hash(file_path)
+
+        # Determine staleness:
+        # - If no stored hash, can't determine (False)
+        # - If file doesn't exist, it's stale (True)
+        # - If hashes differ, it's stale (True)
+        if not stored_hash:
+            stale = False
+        elif current_hash is None:
+            stale = True  # File doesn't exist anymore
+        else:
+            stale = stored_hash != current_hash
+
+        result.append({
+            "file": file_path,
+            "reason": reason,
+            "stale": stale
+        })
+
+    return result
+
+
+def compute_file_hash(file_path: str) -> Optional[str]:
+    """Compute SHA256 hash of file contents."""
+    if not file_path:
+        return None
+
+    try:
+        path = Path(file_path)
+        if not path.is_absolute():
+            path = Path(os.getcwd()) / path
+
+        if path.exists() and path.is_file():
+            import hashlib
+            content = path.read_bytes()
+            return hashlib.sha256(content).hexdigest()[:12]
+    except Exception:
+        pass
+
+    return None
+
+
+# MCP Protocol Implementation
+def handle_initialize(params: dict) -> dict:
+    """Handle MCP initialize request."""
+    return {
+        "protocolVersion": "2024-11-05",
+        "capabilities": {
+            "tools": {}
+        },
+        "serverInfo": {
+            "name": "claude-memory",
+            "version": "0.1.0"
+        }
+    }
+
+
+def handle_tools_list(params: dict) -> dict:
+    """Handle MCP tools/list request."""
+    return {
+        "tools": [
+            {
+                "name": "memory_search",
+                "description": """Search for relevant context from prior sessions.
+
+Use this when:
+- Starting work on a topic you may have researched before
+- Unsure about project conventions or user preferences
+- Looking for decisions made in previous sessions
+
+Returns matching memories with relevance scores.
+Each result includes:
+- question/answer
+- references: files that support this answer (with reasons)
+- staleness: which referenced files have changed since recording
+
+Results with stale references should be verified before relying on them.""",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Search query - what are you looking for?"
+                        }
+                    },
+                    "required": ["query"]
+                }
+            },
+            {
+                "name": "memory_remember",
+                "description": """Store knowledge for future sessions.
+
+Use this to record:
+- User preferences and decisions
+- Hard-won research findings
+- Project conventions and patterns
+
+Each memory should include:
+- question: What question does this answer?
+- answer: The concise answer/finding
+- references: List of relevant files with reasons (optional but recommended)
+
+Example:
+[
+  {
+    "question": "What testing framework does this project use?",
+    "answer": "Jest with React Testing Library",
+    "references": [
+      {"file": "jest.config.js", "reason": "Jest configuration"},
+      {"file": "src/setupTests.ts", "reason": "RTL setup"}
+    ]
+  }
+]
+
+NOTE: Your tool usage is monitored for churn detection. If you find yourself
+searching for the same thing repeatedly, use this tool to record the answer.""",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "memories": {
+                            "type": "array",
+                            "description": "List of memories to store",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "question": {
+                                        "type": "string",
+                                        "description": "What question does this answer?"
+                                    },
+                                    "answer": {
+                                        "type": "string",
+                                        "description": "The concise answer/finding"
+                                    },
+                                    "references": {
+                                        "type": "array",
+                                        "description": "Files that support this answer",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "file": {"type": "string"},
+                                                "reason": {"type": "string"}
+                                            }
+                                        }
+                                    }
+                                },
+                                "required": ["question", "answer"]
+                            }
+                        }
+                    },
+                    "required": ["memories"]
+                }
+            }
+        ]
+    }
+
+
+def handle_tools_call(params: dict) -> dict:
+    """Handle MCP tools/call request."""
+    tool_name = params.get("name")
+    arguments = params.get("arguments", {})
+
+    try:
+        if tool_name == "memory_search":
+            result = memory_search(arguments.get("query", ""))
+        elif tool_name == "memory_remember":
+            result = memory_remember(arguments.get("memories", []))
+        else:
+            return {
+                "content": [{"type": "text", "text": f"Unknown tool: {tool_name}"}],
+                "isError": True
+            }
+
+        return {
+            "content": [{"type": "text", "text": json.dumps(result, indent=2)}],
+            "isError": False
+        }
+    except Exception as e:
+        return {
+            "content": [{"type": "text", "text": f"Error: {str(e)}"}],
+            "isError": True
+        }
+
+
+def main():
+    """Main MCP server loop - reads JSON-RPC from stdin, writes to stdout."""
+    # Ensure db is initialized
+    db.init_schema()
+
+    while True:
+        try:
+            line = sys.stdin.readline()
+            if not line:
+                break
+
+            request = json.loads(line)
+            request_id = request.get("id")
+            method = request.get("method")
+            params = request.get("params", {})
+
+            if method == "initialize":
+                result = handle_initialize(params)
+            elif method == "notifications/initialized":
+                continue  # No response needed for notifications
+            elif method == "tools/list":
+                result = handle_tools_list(params)
+            elif method == "tools/call":
+                result = handle_tools_call(params)
+            else:
+                result = None
+
+            if request_id is not None and result is not None:
+                response = {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": result
+                }
+                sys.stdout.write(json.dumps(response) + "\n")
+                sys.stdout.flush()
+
+        except json.JSONDecodeError:
+            continue
+        except Exception as e:
+            if request_id is not None:
+                error_response = {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {
+                        "code": -32603,
+                        "message": str(e)
+                    }
+                }
+                sys.stdout.write(json.dumps(error_response) + "\n")
+                sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()
