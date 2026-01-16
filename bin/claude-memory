@@ -214,6 +214,146 @@ def append_to_session_log(session_id: str, entry: dict):
 
 
 # =============================================================================
+# Auto Research Capture
+# =============================================================================
+
+def spawn_research_capture(
+    session_id: str,
+    tool_name: str,
+    tool_input: dict,
+    tool_output: str,
+    cwd: str
+):
+    """
+    Spawn async process to extract research findings using Haiku.
+
+    This runs in background to not block the hook response.
+    """
+    # Prepare context for Haiku
+    output_str = str(tool_output)
+    if len(output_str) > 15000:
+        output_str = output_str[:15000] + "\n[TRUNCATED]"
+
+    input_str = json.dumps(tool_input) if isinstance(tool_input, dict) else str(tool_input)
+    if len(input_str) > 2000:
+        input_str = input_str[:2000] + "..."
+
+    # Build the capture script
+    capture_script = f'''
+import os
+import sys
+import json
+import subprocess
+
+# Double fork to fully detach
+if os.fork() > 0:
+    os._exit(0)
+os.setsid()
+if os.fork() > 0:
+    os._exit(0)
+
+# Now fully detached, run capture
+MEMORY_ROOT = "{MEMORY_ROOT}"
+sys.path.insert(0, MEMORY_ROOT + "/lib")
+from db import MemoryDB
+
+db = MemoryDB(MEMORY_ROOT + "/memory.db")
+db.init_schema()
+
+# Get project info
+cwd = {repr(cwd)}
+project_id = None
+branch_id = None
+
+try:
+    import subprocess as sp
+    result = sp.run(["git", "remote", "get-url", "origin"], capture_output=True, text=True, cwd=cwd, timeout=5)
+    git_remote = result.stdout.strip() if result.returncode == 0 else None
+
+    result = sp.run(["git", "branch", "--show-current"], capture_output=True, text=True, cwd=cwd, timeout=5)
+    git_branch = result.stdout.strip() if result.returncode == 0 else None
+
+    project_id = db.get_or_create_project(cwd, git_remote)
+    if git_branch:
+        branch_id = db.get_or_create_branch(project_id, git_branch)
+except:
+    project_id = db.get_or_create_project(cwd, None)
+
+tool_name = {repr(tool_name)}
+tool_input = {repr(input_str)}
+tool_output = {repr(output_str)}
+
+prompt = f"""Extract valuable facts from this tool result that would be worth remembering for future sessions.
+
+TOOL: {{tool_name}}
+INPUT: {{tool_input}}
+OUTPUT:
+{{tool_output}}
+
+Extract ONLY concrete, reusable facts (not transient state like "file not found").
+Good examples:
+- "The authentication module uses JWT tokens stored in localStorage"
+- "Tests are run with pytest and require the TEST_DB env var"
+- "The API rate limit is 100 requests per minute"
+
+Bad examples (don't include):
+- "The grep found 5 matches" (transient)
+- "Error: file not found" (error state)
+
+Respond with JSON:
+{{"findings": [
+  {{"question": "What question does this answer?", "answer": "Concise factual answer"}}
+]}}
+
+If nothing valuable, return {{"findings": []}}"""
+
+try:
+    result = subprocess.run(
+        ["claude", "-p", "--model", "haiku"],
+        input=prompt,
+        capture_output=True,
+        text=True,
+        timeout=30
+    )
+
+    if result.returncode == 0:
+        try:
+            analysis = json.loads(result.stdout.strip())
+            findings = analysis.get("findings", [])
+
+            for finding in findings:
+                question = finding.get("question", "").strip()
+                answer = finding.get("answer", "").strip()
+
+                if question and answer and len(answer) > 10:
+                    # Check for duplicate
+                    existing = db.search_fts(project_id, question, limit=1)
+                    if not existing or existing[0].get("question", "").lower() != question.lower():
+                        db.add_memory(
+                            project_id=project_id,
+                            question=question,
+                            answer=answer,
+                            memory_type="research",
+                            source="auto_capture",
+                            branch_id=branch_id
+                        )
+        except json.JSONDecodeError:
+            pass
+except:
+    pass
+'''
+
+    # Spawn detached process
+    subprocess.Popen(
+        [sys.executable, "-c", capture_script],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True
+    )
+
+
+# =============================================================================
 # Hook Handlers
 # =============================================================================
 
@@ -434,8 +574,25 @@ def hook_post_tool(input_data: dict) -> dict:
     if output_str.lower().startswith(("error", "failed", "not found")):
         return {}
 
-    # Note: Full auto-capture would use claude -p here, but that's expensive
-    # For now, just return empty - the MCP tool is the primary interface
+    # Spawn async research capture (won't block hook)
+    cwd = input_data.get("cwd") or os.getcwd()
+    try:
+        spawn_research_capture(
+            session_id=session_id,
+            tool_name=tool_name,
+            tool_input=tool_input,
+            tool_output=tool_output,
+            cwd=cwd
+        )
+    except Exception as e:
+        # Log error but don't fail the hook
+        error_log = MEMORY_ROOT / "cleanup_errors.log"
+        try:
+            with open(error_log, "a") as f:
+                f.write(f"{datetime.now().isoformat()} [research_capture] {type(e).__name__}: {e}\n")
+        except Exception:
+            pass
+
     return {}
 
 

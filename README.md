@@ -75,14 +75,24 @@ Edit `~/.claude-memory/config.json`:
 ### Optional Features
 
 **Auto-capture research** (`auto_capture_research: true`):
-- Automatically extracts findings from WebSearch, Grep, Read results
-- Uses `claude -p --model haiku` (costs money)
-- Runs async to not slow down Claude
+- Automatically extracts findings from WebSearch, WebFetch, Task, Grep, Read results
+- Filters for research-like queries (READMEs, docs, config files)
+- Uses `claude -p --model haiku` (~$0.001-0.01 per capture)
+- Runs async in background to not slow down Claude
+- Stores as `source: auto_capture` for lower reliability ranking
 
-**Session analysis** (`analyze_sessions: true`):
-- Analyzes full session transcript at end
-- Extracts missed preferences/decisions
-- Uses `claude -p --model haiku` (costs money)
+**Session analysis** (`auto_analyze_orphaned: true`):
+- Analyzes orphaned session transcripts to extract missed memories
+- Runs during cleanup on next session start
+- Extracts: user preferences, research findings, decisions made
+- Uses `claude -p --model haiku` (~$0.01-0.05 per session)
+- Stores as `source: analysis` for lower reliability ranking
+
+**Branch merge detection** (automatic):
+- On session start, detects branches merged into main via `git branch --merged`
+- Copies memories from merged branches to main branch
+- Deduplicates by question similarity
+- Marks branches as merged to prevent re-processing
 
 ## Hooks
 
