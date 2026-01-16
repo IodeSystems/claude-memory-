@@ -19,9 +19,12 @@ class MemoryDB:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
     def _connect(self) -> sqlite3.Connection:
-        """Get database connection."""
-        conn = sqlite3.connect(str(self.db_path))
+        """Get database connection with WAL mode for concurrent access."""
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.row_factory = sqlite3.Row
+        # Enable WAL mode for better concurrent access from multiple processes
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=30000")  # 30 second timeout
         return conn
 
     def init_schema(self):
@@ -364,6 +367,55 @@ class MemoryDB:
     # Session Management
     # =========================================================================
 
+    def create_or_resume_session(
+        self,
+        session_id: str,
+        project_id: int,
+        branch_id: Optional[int] = None,
+        log_file: Optional[str] = None
+    ) -> tuple[int, bool]:
+        """
+        Create a new session or resume an existing one.
+
+        Returns (session_db_id, is_resumed).
+        If session exists with status='idle', resumes it instead of overwriting.
+        """
+        conn = self._connect()
+        cursor = conn.cursor()
+        now = datetime.now().isoformat()
+
+        # Check if session exists
+        cursor.execute(
+            "SELECT id, status, log_file FROM session_logs WHERE session_id = ?",
+            (session_id,)
+        )
+        existing = cursor.fetchone()
+
+        if existing:
+            # Session exists - resume it
+            session_db_id = existing["id"]
+            # Update to active, preserve original log_file if not provided
+            actual_log_file = log_file or existing["log_file"]
+            cursor.execute("""
+                UPDATE session_logs
+                SET status = 'active', last_activity = ?, log_file = ?
+                WHERE session_id = ?
+            """, (now, actual_log_file, session_id))
+            conn.commit()
+            conn.close()
+            return session_db_id, True
+        else:
+            # New session
+            cursor.execute("""
+                INSERT INTO session_logs
+                (session_id, project_id, branch_id, status, last_activity, log_file, started_at)
+                VALUES (?, ?, ?, 'active', ?, ?, ?)
+            """, (session_id, project_id, branch_id, now, log_file, now))
+            session_db_id = cursor.lastrowid
+            conn.commit()
+            conn.close()
+            return session_db_id, False
+
     def create_session(
         self,
         session_id: str,
@@ -371,20 +423,8 @@ class MemoryDB:
         branch_id: Optional[int] = None,
         log_file: Optional[str] = None
     ) -> int:
-        """Create a new session entry with status='active'."""
-        conn = self._connect()
-        cursor = conn.cursor()
-        now = datetime.now().isoformat()
-
-        cursor.execute("""
-            INSERT OR REPLACE INTO session_logs
-            (session_id, project_id, branch_id, status, last_activity, log_file, started_at)
-            VALUES (?, ?, ?, 'active', ?, ?, ?)
-        """, (session_id, project_id, branch_id, now, log_file, now))
-
-        session_db_id = cursor.lastrowid
-        conn.commit()
-        conn.close()
+        """Create a new session entry with status='active'. Wrapper for backwards compat."""
+        session_db_id, _ = self.create_or_resume_session(session_id, project_id, branch_id, log_file)
         return session_db_id
 
     def update_session_activity(self, session_id: str):

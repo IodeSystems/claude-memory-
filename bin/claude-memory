@@ -258,8 +258,14 @@ def hook_session_start(input_data: dict) -> dict:
                 project_path=cwd,
                 project_id=project_id
             )
-        except Exception:
-            pass  # Don't fail session start if cleanup fails
+        except Exception as e:
+            # Log error but don't fail session start
+            error_log = MEMORY_ROOT / "cleanup_errors.log"
+            try:
+                with open(error_log, "a") as f:
+                    f.write(f"{datetime.now().isoformat()} spawn_cleanup failed: {e}\n")
+            except Exception:
+                pass
 
     # Get recent high-value memories for context injection
     memories = db.get_all_memories(project_id, limit=5)

@@ -29,6 +29,7 @@ class CleanupLock:
     def __init__(self, lock_path: Path):
         self.lock_path = lock_path
         self.acquired = False
+        self._fd = None
 
     def _is_process_alive(self, pid: int) -> bool:
         """Check if a process with given PID is still running."""
@@ -40,11 +41,14 @@ class CleanupLock:
 
     def acquire(self) -> bool:
         """
-        Try to acquire the lock.
+        Try to acquire the lock atomically.
 
         Returns True if lock acquired, False if another process holds it.
         Steals lock if holder PID is dead (deadlock detection).
         """
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Check for existing lock and dead holder
         if self.lock_path.exists():
             try:
                 lock_data = json.loads(self.lock_path.read_text())
@@ -54,21 +58,40 @@ class CleanupLock:
                     # Lock is held by a live process
                     return False
                 else:
-                    # Stale lock - holder is dead, steal it
+                    # Stale lock - holder is dead, remove it
+                    try:
+                        self.lock_path.unlink()
+                    except FileNotFoundError:
+                        pass  # Race: another process removed it
+            except (json.JSONDecodeError, KeyError, OSError):
+                # Corrupted lock file, try to remove
+                try:
+                    self.lock_path.unlink()
+                except FileNotFoundError:
                     pass
-            except (json.JSONDecodeError, KeyError):
-                # Corrupted lock file, steal it
-                pass
 
-        # Write our lock
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_data = {
-            "pid": os.getpid(),
-            "started": datetime.now().isoformat()
-        }
-        self.lock_path.write_text(json.dumps(lock_data))
-        self.acquired = True
-        return True
+        # Attempt atomic lock creation using O_CREAT | O_EXCL
+        try:
+            self._fd = os.open(
+                str(self.lock_path),
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                0o644
+            )
+            # Write lock data
+            lock_data = {
+                "pid": os.getpid(),
+                "started": datetime.now().isoformat()
+            }
+            os.write(self._fd, json.dumps(lock_data).encode())
+            os.close(self._fd)
+            self._fd = None
+            self.acquired = True
+            return True
+        except FileExistsError:
+            # Another process won the race
+            return False
+        except OSError:
+            return False
 
     def release(self):
         """Release the lock if we hold it."""
@@ -80,6 +103,12 @@ class CleanupLock:
             except Exception:
                 pass
         self.acquired = False
+        if self._fd is not None:
+            try:
+                os.close(self._fd)
+            except Exception:
+                pass
+            self._fd = None
 
     def __enter__(self):
         return self.acquire()
@@ -89,13 +118,33 @@ class CleanupLock:
         return False
 
 
+GIT_TIMEOUT = 10  # seconds
+
+
+def is_git_repo(project_path: str) -> bool:
+    """Check if a path is inside a git repository."""
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--git-dir"],
+            capture_output=True, text=True, cwd=project_path,
+            timeout=GIT_TIMEOUT
+        )
+        return result.returncode == 0
+    except (subprocess.TimeoutExpired, Exception):
+        return False
+
+
 def get_main_branch(project_path: str) -> Optional[str]:
     """Detect the main branch name (main or master)."""
+    if not is_git_repo(project_path):
+        return None
+
     try:
         # Try to get the default branch from remote
         result = subprocess.run(
             ["git", "symbolic-ref", "refs/remotes/origin/HEAD"],
-            capture_output=True, text=True, cwd=project_path
+            capture_output=True, text=True, cwd=project_path,
+            timeout=GIT_TIMEOUT
         )
         if result.returncode == 0:
             # refs/remotes/origin/main -> main
@@ -105,11 +154,14 @@ def get_main_branch(project_path: str) -> Optional[str]:
         for name in ["main", "master"]:
             result = subprocess.run(
                 ["git", "rev-parse", "--verify", name],
-                capture_output=True, text=True, cwd=project_path
+                capture_output=True, text=True, cwd=project_path,
+                timeout=GIT_TIMEOUT
             )
             if result.returncode == 0:
                 return name
 
+    except subprocess.TimeoutExpired:
+        return None
     except Exception:
         pass
 
@@ -121,7 +173,8 @@ def get_merged_branches(project_path: str, main_branch: str) -> list[str]:
     try:
         result = subprocess.run(
             ["git", "branch", "--merged", main_branch],
-            capture_output=True, text=True, cwd=project_path
+            capture_output=True, text=True, cwd=project_path,
+            timeout=GIT_TIMEOUT
         )
         if result.returncode == 0:
             branches = []
@@ -130,6 +183,8 @@ def get_merged_branches(project_path: str, main_branch: str) -> list[str]:
                 if branch and branch != main_branch:
                     branches.append(branch)
             return branches
+    except subprocess.TimeoutExpired:
+        return []
     except Exception:
         pass
     return []
@@ -212,16 +267,27 @@ def detect_and_merge_branches(db: MemoryDB, project_id: int, project_path: str) 
     return stats
 
 
-def mark_orphaned_sessions(db: MemoryDB, timeout_minutes: int = 30) -> list[dict]:
+def mark_orphaned_sessions(db: MemoryDB, memory_root: Path, timeout_minutes: int = 30) -> list[dict]:
     """
     Find and mark sessions that have gone stale.
+    Also cleans up their churn tracking files.
 
     Returns list of orphaned sessions.
     """
     orphaned = db.get_orphaned_sessions(timeout_minutes)
 
+    tracking_dir = memory_root / "sessions" / "tracking"
+
     for session in orphaned:
         db.update_session_status(session["session_id"], "orphaned")
+
+        # Clean up churn tracking file
+        track_file = tracking_dir / f"{session['session_id']}.jsonl"
+        if track_file.exists():
+            try:
+                track_file.unlink()
+            except Exception:
+                pass
 
     return orphaned
 
@@ -314,6 +380,16 @@ If nothing valuable, return {{"memories": []}}"""
         return False
 
 
+def log_cleanup_error(memory_root: Path, context: str, error: Exception):
+    """Log cleanup errors to a file."""
+    error_log = memory_root / "cleanup_errors.log"
+    try:
+        with open(error_log, "a") as f:
+            f.write(f"{datetime.now().isoformat()} [{context}] {type(error).__name__}: {error}\n")
+    except Exception:
+        pass
+
+
 def run_cleanup(
     memory_root: Path,
     db: MemoryDB,
@@ -336,27 +412,45 @@ def run_cleanup(
         results = {
             "orphaned_sessions": [],
             "branch_merges": {},
-            "haiku_analyzed": 0
+            "haiku_analyzed": 0,
+            "errors": []
         }
 
         timeout_minutes = config.get("orphan_timeout_minutes", 30)
 
-        # 1. Mark orphaned sessions
-        orphaned = mark_orphaned_sessions(db, timeout_minutes)
-        results["orphaned_sessions"] = [s["session_id"] for s in orphaned]
+        # 1. Mark orphaned sessions and clean up tracking files
+        try:
+            orphaned = mark_orphaned_sessions(db, memory_root, timeout_minutes)
+            results["orphaned_sessions"] = [s["session_id"] for s in orphaned]
+        except Exception as e:
+            log_cleanup_error(memory_root, "mark_orphaned_sessions", e)
+            results["errors"].append(f"orphan_detection: {e}")
+            orphaned = []
 
         # 2. Optionally analyze orphaned sessions with Haiku
         if config.get("auto_analyze_orphaned", False):
             for session in orphaned:
-                if analyze_session_with_haiku(session, db):
-                    results["haiku_analyzed"] += 1
+                try:
+                    if analyze_session_with_haiku(session, db):
+                        results["haiku_analyzed"] += 1
+                except Exception as e:
+                    log_cleanup_error(memory_root, f"haiku_analysis:{session.get('session_id')}", e)
+                    results["errors"].append(f"haiku:{session.get('session_id')}: {e}")
 
         # 3. Detect and handle branch merges (if we have project context)
         if project_path and project_id:
-            merge_stats = detect_and_merge_branches(db, project_id, project_path)
-            results["branch_merges"] = merge_stats
+            try:
+                merge_stats = detect_and_merge_branches(db, project_id, project_path)
+                results["branch_merges"] = merge_stats
+            except Exception as e:
+                log_cleanup_error(memory_root, "branch_merge", e)
+                results["errors"].append(f"branch_merge: {e}")
 
         return results
+
+    except Exception as e:
+        log_cleanup_error(memory_root, "run_cleanup", e)
+        return {"error": str(e)}
 
     finally:
         lock.release()
@@ -370,17 +464,50 @@ def spawn_cleanup_background(
     project_id: Optional[int] = None
 ):
     """
-    Spawn cleanup as a background process.
+    Spawn cleanup as a fully detached background process.
 
     This is called from SessionStart hook to not block the session.
+    Uses subprocess with double-fork pattern to fully detach from parent.
     """
-    import multiprocessing
+    # Serialize config to pass to subprocess
+    config_json = json.dumps(config)
 
-    def _run():
-        db = MemoryDB(db_path)
-        db.init_schema()
-        run_cleanup(memory_root, db, config, project_path, project_id)
+    # Python code to run in subprocess
+    cleanup_script = f'''
+import sys
+sys.path.insert(0, {repr(str(SCRIPT_DIR / "lib"))})
+from db import MemoryDB
+from pathlib import Path
+import json
 
-    process = multiprocessing.Process(target=_run, daemon=True)
-    process.start()
-    # Don't wait - let it run in background
+# Double-fork to fully detach
+import os
+if os.fork() > 0:
+    os._exit(0)
+os.setsid()
+if os.fork() > 0:
+    os._exit(0)
+
+# Now fully detached, run cleanup
+from cleanup import run_cleanup
+db = MemoryDB(Path({repr(str(db_path))}))
+db.init_schema()
+config = json.loads({repr(config_json)})
+run_cleanup(
+    Path({repr(str(memory_root))}),
+    db,
+    config,
+    {repr(project_path)},
+    {repr(project_id)}
+)
+'''
+
+    # Spawn detached subprocess
+    subprocess.Popen(
+        [sys.executable, "-c", cleanup_script],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True
+    )
+    # Parent returns immediately, cleanup continues in background
