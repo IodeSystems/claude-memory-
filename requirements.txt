@@ -1,0 +1,10 @@
+# Claude Memory dependencies
+# Install with: pip install -r requirements.txt
+
+# Required for semantic search (Model2Vec)
+# Falls back to BM25-only if not available
+model2vec>=0.3.0
+
+# numpy is installed as a dependency of model2vec
+# but listed here for clarity
+numpy>=1.20.0
