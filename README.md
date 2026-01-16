@@ -165,18 +165,62 @@ Create `~/.claude-memory/config.json` to customize behavior:
 | `cleanup_on_session_start` | true | Spawn background cleanup on each session start |
 | `auto_capture_research` | false | Auto-capture research from tool results (experimental) |
 
+## CLI Commands
+
+```bash
+# Search memories
+claude-memory search "how does authentication work"
+
+# Add a memory manually
+claude-memory add "What testing framework?" "Jest with React Testing Library"
+
+# View token usage (last 7 days)
+claude-memory usage
+
+# View token usage for last N days
+claude-memory usage 30
+```
+
+## Token Tracking
+
+Claude Memory automatically tracks token usage from Claude Code sessions:
+- Collected on session stop/end
+- Stored in `~/.claude-memory/usage.jsonl`
+- Includes input, output, cache read, and cache creation tokens
+
+View with `claude-memory usage`:
+```
+=== Token Usage (Last 7 Days) ===
+
+Sessions:      15
+Input tokens:  1,234
+Output tokens: 56,789
+Cache reads:   123,456
+Cache created: 78,901
+
+Total tokens:  58,023
+
+--- By Project ---
+  .../my-project: 45,000 tokens (8 sessions)
+  .../other-project: 13,023 tokens (7 sessions)
+```
+
 ## File Structure
 
 ```
 ~/.claude-memory/
 ├── memory.db           # SQLite database
 ├── config.json         # Configuration
+├── usage.jsonl         # Token usage per session
+├── cleanup_errors.log  # Error log for diagnostics
 ├── sessions/           # Session transcripts
 ├── bin/
 │   └── claude-memory   # MCP server + hook handler
 ├── lib/
 │   ├── db.py           # Database operations
-│   └── search.py       # Search implementation
+│   ├── search.py       # Search implementation
+│   ├── usage.py        # Token tracking
+│   └── cleanup.py      # Background cleanup
 └── venv/               # Python virtual environment
 ```
 

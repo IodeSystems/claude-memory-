@@ -11,6 +11,7 @@ Usage:
     claude-memory hook session-end     # Handle SessionEnd hook
     claude-memory search <query>       # CLI: search memories
     claude-memory add <question> <answer>  # CLI: add memory
+    claude-memory usage [days]         # CLI: show token usage (default: 7 days)
 """
 
 import json
@@ -29,6 +30,7 @@ sys.path.insert(0, str(SCRIPT_DIR / "lib"))
 
 from db import MemoryDB
 from search import MemorySearch
+from usage import collect_session_usage, get_usage_summary
 
 # Initialize paths
 MEMORY_ROOT = Path(os.environ.get("CLAUDE_MEMORY_ROOT", Path.home() / ".claude-memory"))
@@ -438,12 +440,35 @@ def hook_post_tool(input_data: dict) -> dict:
 
 
 def hook_stop(input_data: dict) -> dict:
-    """Handle Stop hook - mark session as idle (not ended)."""
+    """Handle Stop hook - mark session as idle (not ended), collect token usage."""
     session_id = input_data.get("session_id", "")
+    cwd = input_data.get("cwd") or os.getcwd()
     if not session_id:
         return {}
 
     db = get_db()
+
+    # Collect token usage from Claude's transcript
+    project_id = get_project_id(db, cwd)
+    try:
+        usage = collect_session_usage(MEMORY_ROOT, cwd, session_id, project_id)
+        if usage:
+            append_to_session_log(session_id, {
+                "type": "usage",
+                "input_tokens": usage.get("input_tokens", 0),
+                "output_tokens": usage.get("output_tokens", 0),
+                "cache_read": usage.get("cache_read_input_tokens", 0),
+                "cache_creation": usage.get("cache_creation_input_tokens", 0),
+                "message_count": usage.get("message_count", 0)
+            })
+    except Exception as e:
+        # Log error but don't fail
+        error_log = MEMORY_ROOT / "cleanup_errors.log"
+        try:
+            with open(error_log, "a") as f:
+                f.write(f"{datetime.now().isoformat()} [usage_collection] {type(e).__name__}: {e}\n")
+        except Exception:
+            pass
 
     # Log stop event
     append_to_session_log(session_id, {
@@ -458,12 +483,35 @@ def hook_stop(input_data: dict) -> dict:
 
 
 def hook_session_end(input_data: dict) -> dict:
-    """Handle SessionEnd hook - mark session as ended (if it fires)."""
+    """Handle SessionEnd hook - mark session as ended (if it fires), collect token usage."""
     session_id = input_data.get("session_id", "")
+    cwd = input_data.get("cwd") or os.getcwd()
     if not session_id:
         return {}
 
     db = get_db()
+
+    # Collect token usage from Claude's transcript
+    project_id = get_project_id(db, cwd)
+    try:
+        usage = collect_session_usage(MEMORY_ROOT, cwd, session_id, project_id)
+        if usage:
+            append_to_session_log(session_id, {
+                "type": "usage",
+                "input_tokens": usage.get("input_tokens", 0),
+                "output_tokens": usage.get("output_tokens", 0),
+                "cache_read": usage.get("cache_read_input_tokens", 0),
+                "cache_creation": usage.get("cache_creation_input_tokens", 0),
+                "message_count": usage.get("message_count", 0)
+            })
+    except Exception as e:
+        # Log error but don't fail
+        error_log = MEMORY_ROOT / "cleanup_errors.log"
+        try:
+            with open(error_log, "a") as f:
+                f.write(f"{datetime.now().isoformat()} [usage_collection] {type(e).__name__}: {e}\n")
+        except Exception:
+            pass
 
     # Log session end
     append_to_session_log(session_id, {
@@ -648,6 +696,31 @@ def cli_add(question: str, answer: str):
     print(f"Stored {result['stored']} memory.")
 
 
+def cli_usage(days: int = 7):
+    """CLI: Show token usage summary."""
+    summary = get_usage_summary(MEMORY_ROOT, days=days)
+
+    print(f"\n=== Token Usage (Last {days} Days) ===\n")
+    print(f"Sessions:      {summary.get('session_count', 0)}")
+    print(f"Input tokens:  {summary.get('total_input_tokens', 0):,}")
+    print(f"Output tokens: {summary.get('total_output_tokens', 0):,}")
+    print(f"Cache reads:   {summary.get('total_cache_read', 0):,}")
+    print(f"Cache created: {summary.get('total_cache_creation', 0):,}")
+
+    total = summary.get('total_input_tokens', 0) + summary.get('total_output_tokens', 0)
+    print(f"\nTotal tokens:  {total:,}")
+
+    if summary.get("by_project"):
+        print(f"\n--- By Project ---")
+        for pid, proj in summary["by_project"].items():
+            cwd = proj.get("cwd", "unknown")
+            # Shorten path for display
+            if cwd and len(cwd) > 40:
+                cwd = "..." + cwd[-37:]
+            proj_total = proj.get("input_tokens", 0) + proj.get("output_tokens", 0)
+            print(f"  {cwd}: {proj_total:,} tokens ({proj.get('session_count', 0)} sessions)")
+
+
 def print_usage():
     print(__doc__)
 
@@ -681,6 +754,9 @@ def main():
         cli_search(" ".join(args[1:]))
     elif args[0] == "add" and len(args) >= 3:
         cli_add(args[1], " ".join(args[2:]))
+    elif args[0] == "usage":
+        days = int(args[1]) if len(args) >= 2 else 7
+        cli_usage(days)
     elif args[0] in ("-h", "--help", "help"):
         print_usage()
     else:
